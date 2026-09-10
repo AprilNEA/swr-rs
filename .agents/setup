@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Native prerequisites for both independent GPUI adapter test suites.
+packages=(gcc g++ clang libfontconfig-dev libwayland-dev libxkbcommon-x11-dev
+    libx11-xcb-dev libssl-dev libzstd-dev pkg-config)
+missing=()
+for package in "${packages[@]}"; do
+    if ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed'; then
+        missing+=("$package")
+    fi
+done
+if ((${#missing[@]})); then
+    sudo apt-get update -qq
+    sudo apt-get install -y "${missing[@]}"
+fi
+
+if [[ ! -x "$HOME/.cargo/bin/rustup" ]]; then
+    installer=$(mktemp)
+    trap 'rm -f "$installer"' EXIT
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o "$installer"
+    sh "$installer" -y --profile minimal --default-toolchain 1.98.1
+fi
+source "$HOME/.cargo/env"
+rustup toolchain install 1.98.1 --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
+rustup default 1.98.1
+rustup toolchain install 1.85.0 --profile minimal
+cargo fetch --locked --target x86_64-unknown-linux-gnu

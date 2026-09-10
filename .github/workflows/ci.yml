@@ -21,12 +21,12 @@ jobs:
       - name: Format
         run: cargo fmt --check
       - name: Clippy
-        # swr-gpui builds on the macOS job (gpui needs platform toolchains).
-        run: cargo clippy --workspace --exclude swr-gpui --all-targets -- -D warnings
+        # GPUI adapters have separate jobs with native platform toolchains.
+        run: cargo clippy --workspace --exclude swr-gpui --exclude swr-gpui-pre --all-targets -- -D warnings
       - name: Test
-        run: cargo test --workspace --exclude swr-gpui
+        run: cargo test --workspace --exclude swr-gpui --exclude swr-gpui-pre
       - name: Check (native)
-        run: cargo check --workspace --exclude swr-gpui
+        run: cargo check --workspace --exclude swr-gpui --exclude swr-gpui-pre
       - name: Check facade feature combinations
         run: |
           cargo check -p swr --no-default-features
@@ -39,6 +39,17 @@ jobs:
         run: |
           cargo clippy -p swr-core -p swr --target wasm32-unknown-unknown -- -D warnings
           cargo clippy -p swr-runtime-web --target wasm32-unknown-unknown --all-targets -- -D warnings
+
+  core-msrv:
+    name: Core / no-GUI facade MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.85.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked -p swr-core -p swr --no-default-features --lib
 
   wasm-test:
     name: wasm smoke
@@ -55,17 +66,41 @@ jobs:
         run: wasm-pack test --headless --chrome crates/swr-runtime-web
 
   gpui:
-    name: swr-gpui (macOS)
-    runs-on: macos-latest
+    name: GPUI adapters (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.98.1
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Linux platform dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc g++ clang libfontconfig-dev libwayland-dev \
+            libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev pkg-config
       - name: Clippy
-        run: cargo clippy -p swr-gpui --all-targets -- -D warnings
+        run: cargo clippy --locked -p swr-gpui -p swr-gpui-pre --all-targets -- -D warnings
       - name: Test
-        run: cargo test -p swr-gpui
-      - name: Check facade gpui feature
-        run: cargo check -p swr --no-default-features --features gpui
+        run: cargo test --locked -p swr-gpui -p swr-gpui-pre
+      - name: Check additive facade features and docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          for features in '' gpui gpui-pre gpui,gpui-pre; do
+            cargo clippy --locked -p swr --all-targets --no-default-features --features "$features" -- -D warnings
+            cargo test --locked -p swr --no-default-features --features "$features"
+            cargo doc --locked -p swr --no-default-features --features "$features" --no-deps
+          done
+          cargo doc --locked -p swr-gpui -p swr-gpui-pre --no-deps
+      - name: Package and isolated consumer smoke tests
+        run: bash .github/scripts/check-packages.sh

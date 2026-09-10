@@ -1,7 +1,7 @@
 [package]
 name = "swr"
 description = "Stale-while-revalidate async cache for Rust: the swr-core API plus runtimes and integrations behind feature flags"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -21,14 +21,17 @@ web = ["dep:swr-runtime-web"]
 reqwest = ["dep:swr-reqwest"]
 # ureq fetchers, re-exported as swr::ureq (native targets).
 ureq = ["dep:swr-ureq"]
-# GPUI adapter, re-exported as swr::gpui (native targets).
+# Official GPUI adapter, re-exported as swr::gpui (native targets).
 gpui = ["dep:swr-gpui"]
+# Independent gpui-pre adapter, re-exported as swr::gpui_pre (native targets).
+gpui-pre = ["dep:swr-gpui-pre"]
 
 [dependencies]
 swr-core.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 swr-gpui = { workspace = true, optional = true }
+swr-gpui-pre = { workspace = true, optional = true }
 swr-reqwest = { workspace = true, optional = true }
 swr-runtime-tokio = { workspace = true, optional = true }
 swr-ureq = { workspace = true, optional = true }
@@ -38,3 +41,7 @@ swr-runtime-web = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { version = "1.53.1", features = ["rt", "macros", "time", "test-util"] }
+
+[[example]]
+name = "quickstart"
+required-features = ["tokio"]

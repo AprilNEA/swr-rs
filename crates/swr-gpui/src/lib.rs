@@ -1,4 +1,8 @@
-//! GPUI adapter for swr.
+//! Official GPUI adapter for swr (tested with crates.io gpui 0.2.2).
+//!
+//! For the separate `gpui-pre` distribution, use `swr-gpui-pre` instead.
+//! GPUI types from different packages or sources are not interchangeable;
+//! both adapters share the UI-agnostic [`SwrClient`] from `swr-core`.
 //!
 //! Two pieces:
 //!
@@ -47,9 +51,9 @@ use swr_core::{
 
 /// [`Runtime`] backed by GPUI's [`BackgroundExecutor`].
 ///
-/// Time goes through the executor's clock, so
-/// [`advance_clock`](BackgroundExecutor::advance_clock) moves staleness, GC,
-/// and refresh timers in tests.
+/// Time goes through the executor's clock, so `BackgroundExecutor::advance_clock`
+/// (available with GPUI's `test-support` feature) moves staleness, GC, and
+/// refresh timers in tests.
 #[derive(Clone)]
 pub struct GpuiRuntime {
     executor: BackgroundExecutor,

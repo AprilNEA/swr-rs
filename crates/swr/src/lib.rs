@@ -5,11 +5,12 @@
 //!
 //! | Feature | Default | Provides |
 //! |---|---|---|
-//! | `tokio` | yes | [`TokioRuntime`] on native targets; [`client()`] / [`default_runtime()`] |
-//! | `web` | yes | `WebRuntime` + `WebEventSource` on wasm32; [`client()`] / [`default_runtime()`] |
-//! | `reqwest` | no | reqwest fetchers as [`mod@reqwest`] (native targets) |
-//! | `ureq` | no | ureq fetchers as [`mod@ureq`] (native targets) |
-//! | `gpui` | no | the GPUI adapter as [`mod@gpui`] (native targets) |
+//! | `tokio` | yes | `TokioRuntime` on native targets; `client()` / `default_runtime()` |
+//! | `web` | yes | `WebRuntime` + `WebEventSource` on wasm32; `client()` / `default_runtime()` |
+//! | `reqwest` | no | reqwest fetchers as `swr::reqwest` (native targets) |
+//! | `ureq` | no | ureq fetchers as `swr::ureq` (native targets) |
+//! | `gpui` | no | official GPUI adapter as `swr::gpui` (native targets) |
+//! | `gpui-pre` | no | independent gpui-pre adapter as `swr::gpui_pre` (native targets) |
 //!
 //! A GPUI app that brings no tokio disables the defaults:
 //!
@@ -20,9 +21,17 @@
 //! and builds its client with `swr::gpui::client(cx)`. To supply your own
 //! [`Runtime`], depend on `swr-core` directly instead.
 //!
+//! For `gpui-pre 0.3.4`, select `gpui-pre` and use
+//! `swr::gpui_pre::client(cx)`. Neither feature changes the other's meaning.
+//! Both adapters require Rust 1.98 and expose the same API shape, but their
+//! GPUI entities and contexts are distinct types. See the README for platform
+//! and dependency constraints when enabling both features in one application.
+//!
 //! ```
 //! # #[tokio::main(flavor = "current_thread")]
 //! # async fn main() {
+//! # #[cfg(feature = "tokio")]
+//! # {
 //! use swr::ReadPolicy;
 //!
 //! let client = swr::client();
@@ -35,6 +44,7 @@
 //!     .await
 //!     .unwrap();
 //! assert_eq!(greeting.as_str(), "hello #1");
+//! # }
 //! # }
 //! ```
 #![deny(missing_docs)]
@@ -72,6 +82,12 @@ pub use swr_ureq as ureq;
 /// with `swr::gpui::client(cx)`.
 #[cfg(all(feature = "gpui", not(target_arch = "wasm32")))]
 pub use swr_gpui as gpui;
+
+/// Independent gpui-pre adapter with the same API shape as `swr::gpui`.
+/// Build clients with `swr::gpui_pre::client(cx)` using a gpui-pre context;
+/// official GPUI contexts and entities are not interchangeable with these.
+#[cfg(all(feature = "gpui-pre", not(target_arch = "wasm32")))]
+pub use swr_gpui_pre as gpui_pre;
 
 /// The default [`Runtime`] for this platform: [`TokioRuntime`] on native
 /// targets, `WebRuntime` on wasm32. Pass it to [`SwrClientBuilder::build`]
