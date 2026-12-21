@@ -50,6 +50,7 @@ cargo check --locked -p swr --no-default-features --features nsh
 The [downstream Web fixture](../tests/nsh-web) actually imports `swr::nsh`.
 Check it with just `nsh`, then run `web,nsh` in Chrome using the NSH 0.10.1
 CLI, the `wasm32-unknown-unknown` Rust target, Clang, `llvm-ar` and Node 22+.
+On Ubuntu, install `clang` and `llvm` for the generated host's C dependencies.
 The generated NSH host pins `wasm-bindgen` 0.2.129 independently of this
 workspace. Use a matching `wasm-bindgen-cli` on `PATH` or point
 `NSH_WASM_BINDGEN` to that executable.

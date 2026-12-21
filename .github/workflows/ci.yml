@@ -92,6 +92,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: tests/nsh-web
+      - name: Install the WebAssembly C toolchain for the NSH host
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang llvm
+          llvm-ar --version
       - name: Check downstream import with only the nsh feature
         run: |
           cargo fmt --manifest-path tests/nsh-web/Cargo.toml --check
