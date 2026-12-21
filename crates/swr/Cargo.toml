@@ -25,6 +25,8 @@ ureq = ["dep:swr-ureq"]
 gpui = ["dep:swr-gpui"]
 # Independent gpui-pre adapter, re-exported as swr::gpui_pre (native targets).
 gpui-pre = ["dep:swr-gpui-pre"]
+# Native Shell signals and owner-scoped subscriptions.
+nsh = ["dep:swr-nsh"]
 
 [dependencies]
 swr-core.workspace = true
@@ -32,6 +34,7 @@ swr-core.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 swr-gpui = { workspace = true, optional = true }
 swr-gpui-pre = { workspace = true, optional = true }
+swr-nsh = { workspace = true, optional = true }
 swr-reqwest = { workspace = true, optional = true }
 swr-runtime-tokio = { workspace = true, optional = true }
 swr-ureq = { workspace = true, optional = true }

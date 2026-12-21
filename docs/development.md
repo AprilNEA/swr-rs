@@ -5,13 +5,13 @@ contains the full platform matrix.
 
 ## Core, runtimes, and HTTP
 
-The default `swr` dependency doesn't pull in a GUI. The workspace includes
-both GPUI adapters, so exclude them to run checks without a native UI toolchain:
+The default `swr` dependency doesn't pull in a GUI. To test the workspace
+without any UI adapters, exclude them explicitly:
 
 ```sh
 cargo fmt --check
-cargo test --locked --workspace --exclude swr-gpui --exclude swr-gpui-pre
-cargo clippy --locked --workspace --exclude swr-gpui --exclude swr-gpui-pre --all-targets -- -D warnings
+cargo test --locked --workspace --exclude swr-gpui --exclude swr-gpui-pre --exclude swr-nsh
+cargo clippy --locked --workspace --exclude swr-gpui --exclude swr-gpui-pre --exclude swr-nsh --all-targets -- -D warnings
 cargo check --locked -p swr --no-default-features
 cargo check --locked -p swr --no-default-features --features reqwest,ureq
 ```
@@ -34,6 +34,17 @@ cargo check --locked -p swr-core -p swr-runtime-web -p swr --target wasm32-unkno
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
   cargo test --locked -p swr-runtime-web --target wasm32-unknown-unknown --test smoke
 wasm-pack test --headless --chrome crates/swr-runtime-web
+```
+
+## Native Shell
+
+The [NSH adapter](nsh.md) requires Rust 1.97 or newer. Its headless tests
+run the NSH engine without a display server, JavaScript, or network requests.
+
+```sh
+cargo test --locked -p swr-nsh
+cargo clippy --locked -p swr-nsh --all-targets -- -D warnings
+cargo check --locked -p swr --no-default-features --features nsh
 ```
 
 ## GPUI and the full workspace
@@ -64,4 +75,5 @@ cargo test --locked -p swr-gpui-pre --test gpui --features gpui_platform/runtime
 
 Run `bash .github/scripts/check-packages.sh` with `jq` and the native platform
 toolchain installed. It checks the package archives and builds an isolated
-consumer with neither adapter, each adapter separately, and both together.
+consumer without UI adapters, with each adapter separately, and with both
+GPUI adapters together.

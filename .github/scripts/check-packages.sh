@@ -8,7 +8,7 @@ target=$(jq -r .target_directory <<< "$metadata")
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
-cargo package --allow-dirty --no-verify -p swr-core -p swr-gpui -p swr-gpui-pre -p swr
+cargo package --allow-dirty --no-verify -p swr-core -p swr-gpui -p swr-gpui-pre -p swr-nsh -p swr
 mkdir -p "$scratch/consumer/src"
 cat > "$scratch/consumer/Cargo.toml" <<'TOML'
 [package]
@@ -20,19 +20,21 @@ publish = false
 [features]
 gpui = ["swr/gpui", "dep:swr-gpui", "dep:official"]
 gpui-pre = ["swr/gpui-pre", "dep:swr-gpui-pre", "dep:pre"]
+nsh = ["swr/nsh", "dep:swr-nsh"]
 
 [dependencies]
 swr = { version = "0.1.3", default-features = false }
 swr-core = "0.1.1"
 swr-gpui = { version = "0.1.3", optional = true }
 swr-gpui-pre = { version = "0.1.1", optional = true }
+swr-nsh = { version = "0.1.0", optional = true }
 official = { package = "gpui", version = "=0.2.2", default-features = false, optional = true }
 pre = { package = "gpui-pre", version = "=0.3.4", default-features = false, optional = true }
 
 [patch.crates-io]
 TOML
 
-for name in swr-core swr-gpui swr-gpui-pre swr; do
+for name in swr-core swr-gpui swr-gpui-pre swr-nsh swr; do
     version=$(jq -r --arg name "$name" '.packages[] | select(.name == $name) | .version' <<< "$metadata")
     archive="$target/package/$name-$version.crate"
     tar -xzf "$archive" -C "$scratch"
@@ -53,6 +55,11 @@ cat > "$scratch/consumer/src/lib.rs" <<'RUST'
 pub fn shared_client(client: swr::SwrClient) -> swr_core::SwrClient {
     client
 }
+
+#[cfg(feature = "nsh")]
+pub fn native_shell(client: swr::SwrClient) -> swr_nsh::Client {
+    swr::nsh::Client::from(client)
+}
 RUST
 
 cat > "$scratch/consumer/src/main.rs" <<'RUST'
@@ -63,6 +70,8 @@ fn main() {
     std::hint::black_box(swr_package_consumer::official as fn(&mut official::App) -> swr_core::SwrClient);
     #[cfg(feature = "gpui-pre")]
     std::hint::black_box(swr_package_consumer::pre as fn(&mut pre::App) -> swr_core::SwrClient);
+    #[cfg(feature = "nsh")]
+    std::hint::black_box(swr_package_consumer::native_shell as fn(swr::SwrClient) -> swr_nsh::Client);
     println!("Packaged consumer linked and ran");
 }
 RUST
@@ -102,12 +111,18 @@ reject_dependency() {
     fi
 }
 
-for features in '' gpui gpui-pre gpui,gpui-pre; do
+for features in '' nsh gpui gpui-pre gpui,gpui-pre; do
     tree=$(cargo tree --manifest-path "$manifest" --features "$features" --edges normal,build --prefix none)
+    if [[ "$features" == nsh ]]; then
+        grep -q '^nsh-core v' <<< "$tree"
+        reject_dependency '^nsh-(engine|testing) v' "$tree"
+    else
+        reject_dependency '^nsh-' "$tree"
+    fi
     if [[ "$features" != *gpui-pre* ]]; then
         reject_dependency '^gpui-pre(-[^ ]+)? v' "$tree"
     fi
-    if [[ "$features" == '' || "$features" == gpui-pre ]]; then
+    if [[ "$features" != gpui && "$features" != gpui,gpui-pre ]]; then
         reject_dependency '^gpui v' "$tree"
     fi
     if [[ "$features" == gpui || "$features" == gpui,gpui-pre ]]; then
@@ -122,5 +137,5 @@ for features in '' gpui gpui-pre gpui,gpui-pre; do
 done
 
 core_tree=$(cargo tree --manifest-path "$manifest" -p swr-core --edges normal,build --prefix none)
-reject_dependency '^gpui(-[^ ]+)? v' "$core_tree"
-echo 'Verified swr-core closure: no GPUI'
+reject_dependency '^(gpui|nsh)(-[^ ]+)? v' "$core_tree"
+echo 'Verified swr-core closure: no GPUI or NSH'

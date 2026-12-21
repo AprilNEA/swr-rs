@@ -11,6 +11,7 @@
 //! | `ureq` | no | ureq fetchers as `swr::ureq` (native targets) |
 //! | `gpui` | no | official GPUI adapter as `swr::gpui` (native targets) |
 //! | `gpui-pre` | no | independent gpui-pre adapter as `swr::gpui_pre` (native targets) |
+//! | `nsh` | no | Native Shell signals and queries as `swr::nsh` (native targets) |
 //!
 //! A GPUI app that brings no tokio disables the defaults:
 //!
@@ -89,6 +90,11 @@ pub use swr_gpui as gpui;
 /// official GPUI contexts and entities are not interchangeable with these.
 #[cfg(all(feature = "gpui-pre", not(target_arch = "wasm32")))]
 pub use swr_gpui_pre as gpui_pre;
+
+/// Native Shell adapter. Create the shared client with `swr::nsh::client()`
+/// in an NSH owner, not `swr::client()` in a synchronous component body.
+#[cfg(all(feature = "nsh", not(target_arch = "wasm32")))]
+pub use swr_nsh as nsh;
 
 /// The default [`Runtime`] for this platform: [`TokioRuntime`] on native
 /// targets, `WebRuntime` on wasm32. Pass it to [`SwrClientBuilder::build`]

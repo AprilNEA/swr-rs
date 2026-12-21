@@ -89,7 +89,7 @@ Tokio runtime on native targets and the browser event loop on `wasm32`.
 - **Browser:** keep `WebEventSource::attach(&client)` alive to revalidate on focus and reconnect.
 - **HTTP:** pass an async function or use the optional [`reqwest`](https://docs.rs/swr-reqwest) and [`ureq`](https://docs.rs/swr-ureq) JSON fetchers on native targets.
 - **[GPUI](docs/gpui.md):** the optional `gpui` and `gpui-pre` adapters run on GPUI's executors and expose query state as an entity.
-- **[Native Shell (NSH)](docs/nsh.md):** forward query snapshots to a signal in native Rust. This is an application pattern, not a built-in adapter.
+- **[Native Shell (NSH)](docs/nsh.md):** the optional `nsh` adapter binds queries to native Rust signals and unsubscribes on unmount. Available from Git, not in `0.1.3` on crates.io.
 - **Other runtimes:** implement `Runtime` from [`swr-core`](https://docs.rs/swr-core) to supply a clock, tasks, and timers.
 
 [Development and testing](docs/development.md) · Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
