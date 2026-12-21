@@ -1,7 +1,9 @@
 //! [`SwrClient`]: the public headless client and the async shell
 //! that executes the state machine's effects.
 
+use std::future::{Future, poll_fn};
 use std::sync::{Arc, Weak};
+use std::task::Poll;
 
 use parking_lot::Mutex;
 use tokio::sync::watch;
@@ -21,6 +23,17 @@ mod mutation;
 mod resource;
 
 pub use resource::{Binding, RemoteResource, Resource};
+
+/// Controls whether shared reads continue after their consumers leave.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CancellationPolicy {
+    /// Detached reads finish and populate the cache even with no consumers.
+    #[default]
+    KeepRunning,
+    /// Abort a shared read when its last subscriber or direct waiter leaves.
+    /// Explicit background reads and mutations are not canceled.
+    CancelWhenUnused,
+}
 
 /// Shared core: the single `Inner` lock, the runtime, and the global
 /// default options.
@@ -50,12 +63,30 @@ impl Shared {
                     incarnation,
                     seq,
                     fetcher,
+                    cancel,
                 } => {
-                    // detached — the fetch outlives its callers and
-                    // commits to the cache even if every waiter is dropped.
+                    // The runtime task is detached. Opt-in flights watch their
+                    // own signal; default flights always finish independently
+                    // of their subscribers and direct waiters.
                     let weak = Arc::downgrade(shared);
                     shared.runtime.spawn(Box::pin(async move {
-                        let result = fetcher(key.clone()).await;
+                        // Construct and poll the underlying future only after
+                        // checking the per-flight signal, including the first poll.
+                        let load_key = key.clone();
+                        let load = async move { fetcher(load_key).await };
+                        let mut load = std::pin::pin!(load);
+                        let result = if let Some(mut cancel) = cancel {
+                            poll_fn(|cx| {
+                                if std::pin::Pin::new(&mut cancel).poll(cx).is_ready() {
+                                    return Poll::Ready(None);
+                                }
+                                load.as_mut().poll(cx).map(Some)
+                            })
+                            .await
+                        } else {
+                            Some(load.await)
+                        };
+                        let Some(result) = result else { return };
                         let Some(shared) = weak.upgrade() else { return };
                         let ev = match result {
                             Ok(value) => Event::CommitOk {
@@ -73,6 +104,9 @@ impl Shared {
                         };
                         Shared::dispatch(&shared, ev);
                     }));
+                }
+                Effect::ReleaseFetchSignal(signal) => {
+                    drop(signal);
                 }
                 Effect::Notify { tx, snapshot } => {
                     // sent outside the lock. A commit racing ahead of
@@ -115,7 +149,8 @@ impl Shared {
     /// Test hook: force-remove an entry, simulating a completed GC.
     #[cfg(test)]
     pub(crate) fn force_remove(&self, key: &QueryKey) {
-        self.inner.lock().remove_entry_for_test(key);
+        let signal = self.inner.lock().remove_entry_for_test(key);
+        drop(signal);
     }
 }
 
@@ -130,6 +165,7 @@ pub struct SwrClient {
 #[derive(Debug, Default)]
 pub struct SwrClientBuilder {
     defaults: QueryOptions,
+    cancellation_policy: CancellationPolicy,
 }
 
 impl SwrClientBuilder {
@@ -140,11 +176,25 @@ impl SwrClientBuilder {
         self
     }
 
+    /// Choose the shared-read cancellation policy. Defaults to
+    /// [`CancellationPolicy::KeepRunning`]. With `CancelWhenUnused`, dropping
+    /// the last subscriber or pending direct read aborts the entire flight,
+    /// including retry backoff, without publishing a fetch error. Stale data
+    /// is retained. Immediate stale-while-revalidate refreshes, explicit idle
+    /// revalidation/prefetch intent, and mutations continue in the background.
+    pub fn cancellation_policy(mut self, policy: CancellationPolicy) -> Self {
+        self.cancellation_policy = policy;
+        self
+    }
+
     /// Build the client on the given runtime.
     pub fn build(self, runtime: Arc<dyn Runtime>) -> SwrClient {
         SwrClient {
             shared: Arc::new(Shared {
-                inner: Mutex::new(Inner::new(self.defaults.clone())),
+                inner: Mutex::new(Inner::with_cancellation_policy(
+                    self.defaults.clone(),
+                    self.cancellation_policy,
+                )),
                 runtime,
                 defaults: self.defaults,
             }),
@@ -169,6 +219,28 @@ impl WeakSwrClient {
     /// has been dropped.
     pub fn upgrade(&self) -> Option<SwrClient> {
         self.shared.upgrade().map(|shared| SwrClient { shared })
+    }
+}
+
+/// A direct waiter remains registered across wait-loop pokes and mutation
+/// interruptions. Incarnation fencing makes a late drop harmless after GC.
+struct WaiterGuard {
+    shared: Weak<Shared>,
+    key: QueryKey,
+    incarnation: u64,
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.upgrade() {
+            Shared::dispatch(
+                &shared,
+                Event::WaiterDropped {
+                    key: self.key.clone(),
+                    incarnation: self.incarnation,
+                },
+            );
+        }
     }
 }
 
@@ -206,7 +278,8 @@ impl SwrClient {
     ///
     /// The core applies no timeout: wrap the returned future in
     /// `tokio::time::timeout` or an equivalent if you need one. The fetch
-    /// itself is detached and completes even if this future is dropped.
+    /// itself is detached by default. See [`CancellationPolicy`] to opt into
+    /// aborting reads when their last consumer leaves.
     pub async fn fetch<K, T, E, F>(
         &self,
         key: K,
@@ -282,7 +355,16 @@ impl SwrClient {
             match read {
                 ReadOutcome::Ready(snapshot) => return ready_result(snapshot),
                 ReadOutcome::NoFetcher => return Err(FetchError::NoFetcher),
-                ReadOutcome::Wait { target, rx } => {
+                ReadOutcome::Wait {
+                    target,
+                    incarnation,
+                    rx,
+                } => {
+                    let _waiter = incarnation.map(|incarnation| WaiterGuard {
+                        shared: Arc::downgrade(&self.shared),
+                        key: query_key.clone(),
+                        incarnation,
+                    });
                     match self.wait(rx, target, &query_key).await {
                         WaitOutcome::Data(value) => return Ok(downcast_value(value)),
                         WaitOutcome::Error(error) => {
@@ -334,10 +416,7 @@ impl SwrClient {
             if poke {
                 // idempotent poke (revalidation requests dedup); always fall through to
                 // the await — never re-check immediately.
-                Shared::dispatch(
-                    &self.shared,
-                    Event::RevalidateRequested { key: key.clone() },
-                );
+                Shared::dispatch(&self.shared, Event::WaitPoke { key: key.clone() });
             }
             if rx.changed().await.is_err() {
                 return WaitOutcome::Closed;

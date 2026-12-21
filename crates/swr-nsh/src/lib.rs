@@ -2,7 +2,7 @@
 //!
 //! Create one [`client()`] in a shared NSH owner. Its queries follow the signals
 //! read in their subscription closures. Disposing a child drops its subscriptions
-//! without cancelling a shared fetch or clearing the parent's cache.
+//! without interrupting other subscribers or clearing the parent's cache.
 //!
 //! ```no_run
 //! use nsh_core::prelude::*;
@@ -22,8 +22,8 @@
 //!
 //! Read `query.state().get()` inside a binding. The outer `None` means no
 //! active subscription. A snapshot can contain both cached data and a refresh
-//! error. Native loaders run on Tokio and must not capture NSH signals.
-#![cfg(not(target_arch = "wasm32"))]
+//! error. Ordinary loaders run outside NSH, even in the browser. Create an
+//! [`owner_fetcher`] in the shared owner for NSH's network stack or signals.
 #![deny(missing_docs)]
 
 use std::sync::Arc;
@@ -31,8 +31,13 @@ use std::sync::Arc;
 use nsh_core::prelude::{
     ReadSignal, Signal, SignalEquals, Stored, effect, signal_with, spawn, stored,
 };
-use swr_core::{Observer, QueryHandle, QueryState, Resource, Revalidator, SwrClient};
-use swr_runtime_tokio::TokioRuntime;
+use swr_core::{
+    MaybeSend, MaybeSync, Observer, QueryHandle, QueryState, Resource, Revalidator, SwrClient,
+    SwrClientBuilder,
+};
+
+mod loader;
+pub use loader::owner_fetcher;
 
 /// A shared cache scoped to the owner that created it. Copies refer to the
 /// same cache. Pass it to children directly or with NSH's `provide_context`.
@@ -41,15 +46,27 @@ pub struct Client {
     inner: ReadSignal<Option<SwrClient>>,
 }
 
-/// Create a cache in a native NSH component or store, without starting a runtime.
+/// Create a cache in an NSH component or store, without starting a runtime.
 ///
-/// The synchronous component body may not have a current Tokio handle. NSH
-/// enters its configured runtime when it polls the owner-scoped task instead.
+/// Uses NSH's current Tokio runtime on native and the browser event loop on
+/// wasm32. Neither installs focus, visibility or connectivity listeners.
 /// Use [`Client::from`] if the application already owns an [`SwrClient`].
 pub fn client() -> Client {
+    client_with(SwrClient::builder())
+}
+
+/// Like [`client()`], but with application-supplied cache options, including
+/// the policy for cancelling requests when their last consumer leaves.
+pub fn client_with(builder: SwrClientBuilder) -> Client {
     let inner = signal_with(None, SignalEquals::Never);
+    // The synchronous component body may not have a current Tokio handle.
+    // Keep the same first-poll readiness contract on both platforms.
     spawn(async move {
-        inner.set(Some(SwrClient::new(Arc::new(TokioRuntime::current()))));
+        #[cfg(not(target_arch = "wasm32"))]
+        let runtime = swr_runtime_tokio::TokioRuntime::current();
+        #[cfg(target_arch = "wasm32")]
+        let runtime = swr_runtime_web::WebRuntime::new();
+        inner.set(Some(builder.build(Arc::new(runtime))));
     });
     Client {
         inner: inner.read_only(),
@@ -84,8 +101,8 @@ impl Client {
         subscribe: impl Fn(&SwrClient) -> Option<QueryHandle<T, E>> + 'static,
     ) -> Query<T, E>
     where
-        T: Send + Sync + 'static,
-        E: Send + Sync + 'static,
+        T: MaybeSend + MaybeSync + 'static,
+        E: MaybeSend + MaybeSync + 'static,
     {
         let query = Query::empty();
         effect(move || {
@@ -111,7 +128,7 @@ impl<T, E> Clone for Query<T, E> {
     }
 }
 
-impl<T: Send + Sync + 'static, E: Send + Sync + 'static> Query<T, E> {
+impl<T: MaybeSend + MaybeSync + 'static, E: MaybeSend + MaybeSync + 'static> Query<T, E> {
     fn empty() -> Self {
         Self {
             state: signal_with(None, SignalEquals::Never),

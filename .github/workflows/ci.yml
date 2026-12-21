@@ -44,6 +44,7 @@ jobs:
         run: |
           cargo clippy -p swr-core -p swr --target wasm32-unknown-unknown -- -D warnings
           cargo clippy -p swr-runtime-web --target wasm32-unknown-unknown --all-targets -- -D warnings
+          cargo clippy --locked -p swr-nsh -p swr --no-default-features --features swr/nsh --target wasm32-unknown-unknown -- -D warnings
 
   core-msrv:
     name: Core / no-GUI facade MSRV
@@ -69,6 +70,37 @@ jobs:
         run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
       - name: Run wasm tests (headless Chrome)
         run: wasm-pack test --headless --chrome crates/swr-runtime-web
+
+  nsh-web:
+    name: NSH Web / Chrome
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: '0.10.1'
+          components: web
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tests/nsh-web
+      - name: Check downstream import with only the nsh feature
+        run: |
+          cargo fmt --manifest-path tests/nsh-web/Cargo.toml --check
+          cargo check --manifest-path tests/nsh-web/Cargo.toml --no-default-features --target wasm32-unknown-unknown
+      - name: Install the matching wasm-bindgen CLI
+        # nsh-gpu 0.10.1 pins its own version, independent of the root lockfile.
+        run: cargo install wasm-bindgen-cli --version 0.2.129 --locked --bin wasm-bindgen
+      - name: Test web + nsh with a real loopback transport
+        run: node tests/nsh-web/run.mjs --browser "$(command -v google-chrome)"
 
   gpui:
     name: GPUI adapters (${{ matrix.os }})

@@ -1,0 +1,16 @@
+[package]
+name = "nsh-app-swr-web"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# This is a downstream app, not a member of the library workspace.
+[workspace]
+
+[features]
+default = ["web"]
+web = ["swr/web"]
+
+[dependencies]
+nsh-core = "=0.10.1"
+swr = { path = "../../crates/swr", default-features = false, features = ["nsh"] }

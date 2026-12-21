@@ -12,7 +12,7 @@ Add these dependencies to `Cargo.toml` for a native Tokio app:
 
 ```toml
 [dependencies]
-swr = "0.1.4"
+swr = "0.1.5"
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
@@ -65,7 +65,9 @@ a request.
 Use `subscribe` to follow a key. Read `handle.snapshot()` immediately, then
 read it again after each `handle.changed().await`. If a refresh fails, the
 snapshot can contain **both the previous data and the error**. Dropping the
-handle unsubscribes.
+handle unsubscribes. Reads finish by default; opt into
+[cancellation](https://github.com/AprilNEA/swr-rs/blob/master/docs/queries.md#cancel-unused-reads)
+to drop a pending read when its last consumer leaves.
 
 Share one `SwrClient` across callers that should share data. Clones use the
 same cache. Include every input that changes the result in the key, such as
@@ -89,7 +91,7 @@ Tokio runtime on native targets and the browser event loop on `wasm32`.
 - **Browser:** keep `WebEventSource::attach(&client)` alive to revalidate on focus and reconnect.
 - **HTTP:** pass an async function or use the optional [`reqwest`](https://docs.rs/swr-reqwest) and [`ureq`](https://docs.rs/swr-ureq) JSON fetchers on native targets.
 - **[GPUI](https://github.com/AprilNEA/swr-rs/blob/master/docs/gpui.md):** the optional `gpui` and `gpui-pre` adapters run on GPUI's executors and expose query state as an entity.
-- **[Native Shell (NSH)](https://github.com/AprilNEA/swr-rs/blob/master/docs/nsh.md):** the optional `nsh` feature exposes [`swr-nsh`](https://docs.rs/swr-nsh) as `swr::nsh`. It binds queries to native Rust signals and unsubscribes on unmount.
+- **[Native Shell (NSH)](https://github.com/AprilNEA/swr-rs/blob/master/docs/nsh.md):** `nsh` exposes `swr::nsh` for Rust components on native and Web. It binds queries to signals, unsubscribes on unmount, and can run loaders in a shared NSH owner.
 - **Other runtimes:** implement `Runtime` from [`swr-core`](https://docs.rs/swr-core) to supply a clock, tasks, and timers.
 
 [Development and testing](https://github.com/AprilNEA/swr-rs/blob/master/docs/development.md) · Licensed under [MIT](https://github.com/AprilNEA/swr-rs/blob/master/LICENSE-MIT) or [Apache-2.0](https://github.com/AprilNEA/swr-rs/blob/master/LICENSE-APACHE).

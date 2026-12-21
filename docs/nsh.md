@@ -4,13 +4,18 @@ Use [NSH](https://nsh.dev)'s `resource` for a load that belongs to one view.
 Use `swr-nsh` when multiple views or Rust services should share cached data,
 in-flight requests, or invalidation by key.
 
-The adapter targets **native Rust** (Rust 1.97+, NSH 0.10.1). Enable `nsh` on
-`swr` 0.1.4 or later. It does not require GPUI or the default `swr` features.
+The same Rust components run on native targets and `wasm32-unknown-unknown`
+(Rust 1.97+, NSH 0.10.1). The `nsh` feature alone selects the adapter's
+runtime. Add `web` if you also want the facade's `swr::client()`, `WebRuntime`
+or `WebEventSource` on wasm. No GPUI or default features are required.
+
+Web support starts with `swr` 0.1.5 and `swr-nsh` 0.1.1. The adapter in
+`swr` 0.1.4 was native-only.
 
 ```toml
 [dependencies]
 nsh-core = "0.10.1"
-swr = { version = "0.1.4", default-features = false, features = ["nsh"] }
+swr = { version = "0.1.5", default-features = false, features = ["web", "nsh"] }
 ```
 
 ## Follow the selected account
@@ -52,18 +57,90 @@ fn Inbox() -> impl IntoElement {
 
 `account.set(Some(7))` switches the subscription and redirects `revalidate()`
 to account 7. `account.set(None)` disables the query. Read signals in the
-subscription closure, not the loader: native loaders must be `Send` and may
-run on another thread.
+subscription closure to track key changes. Ordinary loaders are invoked and
+polled **outside NSH**: on Tokio on native, via `spawn_local` on Web. Pass
+owned inputs to them. Browser keys, values and errors may be non-`Send`.
 
 `unread.state()` is a read-only signal. Its outer `None` means the client is
 starting, the query is disabled, or the subscription closed. For an active
 query, `is_loading` describes the first load and `is_validating` includes
 background refreshes. A failed refresh can keep the previous data.
 
+## Run a loader in NSH
+
+Use an ordinary fetcher for a context-free transport. For `nsh_core`'s
+`fetch`, a signal or an engine-bound RPC, create `owner_fetcher` **once in
+the session owner**, not in the first view or a rerunning query effect.
+Look up services using `use_context` in the component body and capture the
+result. Do not try to restore the engine with `Owner::run` in a browser task.
+
+```rust
+use nsh_core::prelude::*;
+use swr::{CancellationPolicy, QueryOptions, SwrClient, nsh};
+
+let cache = nsh::client_with(
+    SwrClient::builder().cancellation_policy(CancellationPolicy::CancelWhenUnused),
+);
+let sites = nsh::owner_fetcher(
+    |(_, tenant): (&'static str, u64)| async move {
+        let response = fetch(format!("https://example.org/sites/{tenant}")).await?;
+        if !response.ok() {
+            return Err(format!("HTTP {}", response.status()));
+        }
+        Ok(response.text())
+    },
+    || "session ended".to_owned(),
+);
+let verified_tenant = signal(None::<u64>);
+let query = cache.query(move |client| {
+    let tenant = verified_tenant.get()?;
+    let options = QueryOptions {
+        revalidate_on_focus: false,
+        revalidate_on_online: false,
+        refresh_interval: None,
+        ..Default::default()
+    };
+    Some(client.subscribe(("sites", tenant), sites.clone(), options))
+});
+```
+
+Grant the API host in `nsh.json` and configure CORS for the browser. The
+adapter sends each request to its own task under the creating owner. Both
+construction and polling happen there, including after `await`. The second
+closure supplies a typed error **outside NSH** if a client outlives the
+owner. It preserves the application's error type without requiring `Clone`.
+
+The default is `KeepRunning`. With `CancelWhenUnused`, dropping the last
+consumer drops the pending NSH load, too. NSH Web's `fetch` then aborts the
+browser request on the engine pump. A custom RPC must propagate cancellation
+itself. See [cancellation semantics](queries.md#cancel-unused-reads).
+
+## Gate queries on a verified session
+
+Neither `nsh::client()` nor `nsh::client_with(...)` installs DOM listeners.
+For authenticated data, skip `WebEventSource::attach` and use the options
+above on **every** subscriber for the key. An active subscriber can enable
+automatic events or a timer for all of them.
+
+1. On hide, disconnect or sign-out, close the gate (`verified_tenant.set(None)`),
+   invalidate the application's verification generation and stop manual refreshes.
+   Use `peek` for a passive snapshot: `observe` can trigger an existing loader.
+2. Coalesce focus, visibility and reconnect events. Verify the session once;
+   check that the generation, visibility, connectivity and page are still current
+   before accepting the result. Check those conditions before retries as well.
+3. After success, enable the subscription. For a forced refresh, invalidate
+   the **idle** key first; don't unconditionally refresh again on mount.
+   On failure or an identity change, dispose the old session owner and client.
+   Use a new client or generation key to isolate pre-pause work when required.
+   Never put credentials in a key.
+
+See the [Chrome fixture](../tests/nsh-web/src/lib.rs) for an application-owned
+gate that mounts a fresh shared cache only after verification.
+
 ## Share an existing cache
 
-- `nsh::client()` captures NSH's Tokio runtime in an owner-scoped task. A
-  synchronous component body may not have a current runtime. `cache.get()`
+- `nsh::client()` captures NSH's Tokio runtime in an owner-scoped task on
+  native and uses the browser event loop on Web. `cache.get()`
   returns `None` until the task runs, then a `SwrClient` clone for writes and
   invalidation. `cache.query(...)` waits for readiness automatically.
 - `nsh::Client::from(existing.clone())` wraps an existing `SwrClient` immediately.
@@ -78,4 +155,4 @@ cancel an in-flight request shared by other views. See the [headless tests](../c
 for examples of sharing, switching accounts, and retrying after failure.
 
 TSX views need a Rust module or component to expose this data. The adapter is
-not a TSX package or a WebAssembly runtime.
+not a TSX package.

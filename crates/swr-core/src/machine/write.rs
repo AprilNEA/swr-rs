@@ -34,8 +34,8 @@ pub(crate) enum Invalidation {
 }
 
 impl EntryCore {
-    fn local_write(&mut self, value: ErasedValue, now: Instant) {
-        self.discard_flight();
+    fn local_write(&mut self, value: ErasedValue, now: Instant, ctx: &mut Ctx) {
+        self.discard_flight(ctx);
         self.optimistic = None;
         self.data = Some(value);
         self.data_seq = self.seq;
@@ -44,7 +44,7 @@ impl EntryCore {
         self.error_seq = 0;
     }
 
-    fn apply_mutation(&mut self, result: MutationResult, now: Instant) {
+    fn apply_mutation(&mut self, result: MutationResult, now: Instant, ctx: &mut Ctx) {
         match result {
             MutationResult::Write(CacheWrite::Replace(value)) => {
                 // Population supersedes old dirtiness, not an invalidation
@@ -52,7 +52,7 @@ impl EntryCore {
                 if self.invalidated_at != Some(self.seq) {
                     self.invalidated_at = None;
                 }
-                self.local_write(value, now);
+                self.local_write(value, now, ctx);
             }
             MutationResult::Write(CacheWrite::KeepCommitted) => self.optimistic = None,
             MutationResult::Write(CacheWrite::Invalidate) => {
@@ -83,7 +83,7 @@ impl Inner {
         ctx: &mut Ctx,
     ) {
         let e = self.entry_or_create(&key);
-        e.local_write(value, now);
+        e.local_write(value, now, ctx);
         e.invalidated_at = None;
         e.revalidate_after_mutation = false;
         ctx.mark_touched(&key);
@@ -100,7 +100,7 @@ impl Inner {
         e.mutation_active += 1;
         // While any mutation is active no new flight can start. Only a new
         // write can advance this sequence and revoke the ticket.
-        e.discard_flight();
+        e.discard_flight(ctx);
         e.optimistic = optimistic;
         e.revalidate_after_mutation = false;
         ctx.mark_touched(&key);
@@ -130,7 +130,7 @@ impl Inner {
         // A ticket is owned by exactly one future and consumed exactly once.
         e.mutation_active -= 1;
         if token.seq == e.seq {
-            e.apply_mutation(result, now);
+            e.apply_mutation(result, now, ctx);
             e.revalidate_after_mutation = revalidate;
         }
         // A superseded future can be the last one out. It releases the gate,
@@ -139,6 +139,9 @@ impl Inner {
             let requested = std::mem::take(&mut e.revalidate_after_mutation);
             if (requested || (e.invalidated_at.is_some() && e.is_active())) && e.can_start_fetch() {
                 start_fetch(e, key, ctx);
+                if requested && !e.is_active() {
+                    e.background_intent = true;
+                }
             }
         }
         ctx.mark_touched(key);
@@ -175,7 +178,7 @@ fn invalidate(e: &mut EntryCore, key: &QueryKey, ctx: &mut Ctx) {
         return;
     }
     if e.inflight.is_some() {
-        e.discard_flight();
+        e.discard_flight(ctx);
     }
     if e.is_active() && e.can_start_fetch() {
         start_fetch(e, key, ctx);

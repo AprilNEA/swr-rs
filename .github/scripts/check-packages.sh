@@ -23,11 +23,11 @@ gpui-pre = ["swr/gpui-pre", "dep:swr-gpui-pre", "dep:pre"]
 nsh = ["swr/nsh", "dep:swr-nsh"]
 
 [dependencies]
-swr = { version = "0.1.4", default-features = false }
-swr-core = "0.1.1"
+swr = { version = "0.1.5", default-features = false }
+swr-core = "0.1.2"
 swr-gpui = { version = "0.1.3", optional = true }
 swr-gpui-pre = { version = "0.1.1", optional = true }
-swr-nsh = { version = "0.1.0", optional = true }
+swr-nsh = { version = "0.1.1", optional = true }
 official = { package = "gpui", version = "=0.2.2", default-features = false, optional = true }
 pre = { package = "gpui-pre", version = "=0.3.4", default-features = false, optional = true }
 
@@ -58,6 +58,9 @@ pub fn shared_client(client: swr::SwrClient) -> swr_core::SwrClient {
 
 #[cfg(feature = "nsh")]
 pub fn native_shell(client: swr::SwrClient) -> swr_nsh::Client {
+    let policy = swr::CancellationPolicy::CancelWhenUnused;
+    let builder = swr_core::SwrClient::builder().cancellation_policy(policy);
+    let _: swr_nsh::Client = swr::nsh::client_with(builder);
     swr::nsh::Client::from(client)
 }
 RUST

@@ -16,8 +16,9 @@ pub trait Runtime: MaybeSend + MaybeSync + 'static {
     /// The current instant.
     fn now(&self) -> Instant;
 
-    /// Spawn a detached task. Fetches and timers must keep running after the
-    /// caller disappears.
+    /// Spawn a detached task, independent of the initiating caller. The core
+    /// handles opt-in read cancellation inside the supplied future; the
+    /// runtime must not cancel tasks merely because a caller disappears.
     fn spawn(&self, fut: RuntimeFuture);
 
     /// A future resolving at `at`. Implementations may create it lazily; it is

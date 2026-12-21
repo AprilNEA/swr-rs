@@ -47,6 +47,26 @@ cargo clippy --locked -p swr-nsh --all-targets -- -D warnings
 cargo check --locked -p swr --no-default-features --features nsh
 ```
 
+The [downstream Web fixture](../tests/nsh-web) actually imports `swr::nsh`.
+Check it with just `nsh`, then run `web,nsh` in Chrome using the NSH 0.10.1
+CLI, the `wasm32-unknown-unknown` Rust target, Clang, `llvm-ar` and Node 22+.
+The generated NSH host pins `wasm-bindgen` 0.2.129 independently of this
+workspace. Use a matching `wasm-bindgen-cli` on `PATH` or point
+`NSH_WASM_BINDGEN` to that executable.
+
+```sh
+cargo check --manifest-path tests/nsh-web/Cargo.toml --no-default-features --target wasm32-unknown-unknown
+node tests/nsh-web/run.mjs
+```
+
+Pass `--browser /path/to/chrome` to select a binary. The script starts a
+temporary loopback HTTP server and runs `nsh test --target web`. The Rust
+app uses NSH's real engine and HTTP API in every scenario. The server holds
+old responses until the test explicitly releases them. The last-unmount
+test waits for the server to see the unfinished response disconnect **before**
+closing the app. Platform tests skip the native Rust tests above; run both
+suites.
+
 ## GPUI and the full workspace
 
 The [GPUI adapters](gpui.md) require Rust 1.98 (CI uses 1.98.1). On Debian or

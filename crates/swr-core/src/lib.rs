@@ -47,6 +47,8 @@ mod runtime;
 mod snapshot;
 
 #[cfg(test)]
+mod cancellation_tests;
+#[cfg(test)]
 mod integration_tests;
 
 /// The one `Instant` used across the library. On native targets it
@@ -54,7 +56,10 @@ mod integration_tests;
 /// backed by the Performance API.
 pub use web_time::Instant;
 
-pub use client::{Binding, RemoteResource, Resource, SwrClient, SwrClientBuilder, WeakSwrClient};
+pub use client::{
+    Binding, CancellationPolicy, RemoteResource, Resource, SwrClient, SwrClientBuilder,
+    WeakSwrClient,
+};
 pub use erased::{BoxedFuture, ErasedValue};
 pub use error::{Closed, FetchError};
 pub use fetcher::Fetcher;

@@ -7637,7 +7637,7 @@ dependencies = [
 
 [[package]]
 name = "swr"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "swr-core",
  "swr-gpui",
@@ -7652,7 +7652,7 @@ dependencies = [
 
 [[package]]
 name = "swr-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "parking_lot",
  "proptest",
@@ -7679,13 +7679,14 @@ dependencies = [
 
 [[package]]
 name = "swr-nsh"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nsh-core",
  "nsh-engine",
  "nsh-testing",
  "swr-core",
  "swr-runtime-tokio",
+ "swr-runtime-web",
  "tokio",
 ]
 

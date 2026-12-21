@@ -11,7 +11,7 @@
 //! | `ureq` | no | ureq fetchers as `swr::ureq` (native targets) |
 //! | `gpui` | no | official GPUI adapter as `swr::gpui` (native targets) |
 //! | `gpui-pre` | no | independent gpui-pre adapter as `swr::gpui_pre` (native targets) |
-//! | `nsh` | no | Native Shell signals and queries as `swr::nsh` (native targets) |
+//! | `nsh` | no | Native Shell signals and owner-scoped loaders as `swr::nsh` (native and browser) |
 //!
 //! A GPUI app that brings no tokio disables the defaults:
 //!
@@ -57,11 +57,11 @@
 use std::sync::Arc;
 
 pub use swr_core::{
-    Binding, BoxedFuture, CacheWrite, Closed, ErasedValue, FetchError, Fetcher, Instant,
-    IntoKeyPrefix, IntoQueryKey, IntoSegment, IntoSegments, MaybeSend, MaybeSync, MutateOptions,
-    Observer, QueryHandle, QueryKey, QueryOptions, QueryState, ReadPolicy, RemoteResource,
-    Resource, Retry, RetryPolicy, Revalidator, Runtime, RuntimeFuture, Segment, Snapshot,
-    SwrClient, SwrClientBuilder, SwrEvent, WeakSwrClient,
+    Binding, BoxedFuture, CacheWrite, CancellationPolicy, Closed, ErasedValue, FetchError, Fetcher,
+    Instant, IntoKeyPrefix, IntoQueryKey, IntoSegment, IntoSegments, MaybeSend, MaybeSync,
+    MutateOptions, Observer, QueryHandle, QueryKey, QueryOptions, QueryState, ReadPolicy,
+    RemoteResource, Resource, Retry, RetryPolicy, Revalidator, Runtime, RuntimeFuture, Segment,
+    Snapshot, SwrClient, SwrClientBuilder, SwrEvent, WeakSwrClient,
 };
 
 #[cfg(all(feature = "tokio", not(target_arch = "wasm32")))]
@@ -93,7 +93,7 @@ pub use swr_gpui_pre as gpui_pre;
 
 /// Native Shell adapter. Create the shared client with `swr::nsh::client()`
 /// in an NSH owner, not `swr::client()` in a synchronous component body.
-#[cfg(all(feature = "nsh", not(target_arch = "wasm32")))]
+#[cfg(feature = "nsh")]
 pub use swr_nsh as nsh;
 
 /// The default [`Runtime`] for this platform: [`TokioRuntime`] on native

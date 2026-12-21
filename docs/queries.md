@@ -72,6 +72,38 @@ background refresh, a subsequent `EnsureFresh` can still return the previous
 value within its freshness window. To see the outcome, use a subscription,
 wait while `snapshot().is_validating` is true, then inspect `data` and `error`.
 
+## Cancel unused reads
+
+By default (`CancellationPolicy::KeepRunning`), a read can finish and warm the
+cache after all its callers leave. To cancel reads that nobody needs, choose
+the policy once for the shared client (in a Tokio task or in the browser):
+
+```rust
+use swr::{CancellationPolicy, SwrClient};
+
+let client = SwrClient::builder()
+    .cancellation_policy(CancellationPolicy::CancelWhenUnused)
+    .build(swr::default_runtime());
+```
+
+Subscriptions, observers and pending `fetch` calls share a request. Dropping
+one consumer doesn't interrupt the others. On the last drop SWR retires the
+request, clears `is_validating` and drops the loader future, including any
+`Retry` backoff. A late reply cannot replace newer data. Cancellation does
+not publish a fetch error or erase the previous value. The next subscription
+can load again.
+
+A stale hit that returns immediately asks for a **background** refresh: it
+must not cancel itself on return. Explicit refreshes of idle keys and writes
+also have a lifecycle independent of a view. To keep a prefetch that waits
+for a result alive, keep awaiting it.
+
+Dropping a future only stops the transport if the transport supports it.
+For browser `fetch`, wire an `AbortController` to the request and abort on
+drop, or use [NSH's owner-scoped loader](nsh.md#run-a-loader-in-nsh). A
+detached task, a blocking thread or an RPC without a cancel protocol can
+continue. Cancellation never guarantees rollback on a server.
+
 ## Invalidate the right entries
 
 - `user.invalidate()` marks just this tenant and user stale.
