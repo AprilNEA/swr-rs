@@ -12,7 +12,7 @@ Add these dependencies to `Cargo.toml` for a native Tokio app:
 
 ```toml
 [dependencies]
-swr = "0.1.3"
+swr = "0.1.4"
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
@@ -70,7 +70,7 @@ handle unsubscribes.
 Share one `SwrClient` across callers that should share data. Clones use the
 same cache. Include every input that changes the result in the key, such as
 `("inbox", account_id)`. For a query used in several places, define its key,
-value and error types once with a [typed resource](docs/queries.md).
+value and error types once with a [typed resource](https://github.com/AprilNEA/swr-rs/blob/master/docs/queries.md).
 
 ## Examples
 
@@ -78,8 +78,8 @@ Run these from the repository root:
 
 | Example | What it shows |
 | --- | --- |
-| [`cargo run -p swr-runtime-tokio --example bff`](crates/swr-runtime-tokio/examples/bff.rs) | Count upstream calls, watch a refresh, and invalidate a group of keys. |
-| [`cargo run -p swr --example quickstart`](crates/swr/examples/quickstart.rs) | Load a typed resource, show an optimistic edit, and commit the server's reply. |
+| [`cargo run -p swr-runtime-tokio --example bff`](https://github.com/AprilNEA/swr-rs/blob/master/crates/swr-runtime-tokio/examples/bff.rs) | Count upstream calls, watch a refresh, and invalidate a group of keys. |
+| [`cargo run -p swr --example quickstart`](https://github.com/AprilNEA/swr-rs/blob/master/crates/swr/examples/quickstart.rs) | Load a typed resource, show an optimistic edit, and commit the server's reply. |
 
 ## Runtimes and integrations
 
@@ -88,8 +88,8 @@ Tokio runtime on native targets and the browser event loop on `wasm32`.
 
 - **Browser:** keep `WebEventSource::attach(&client)` alive to revalidate on focus and reconnect.
 - **HTTP:** pass an async function or use the optional [`reqwest`](https://docs.rs/swr-reqwest) and [`ureq`](https://docs.rs/swr-ureq) JSON fetchers on native targets.
-- **[GPUI](docs/gpui.md):** the optional `gpui` and `gpui-pre` adapters run on GPUI's executors and expose query state as an entity.
-- **[Native Shell (NSH)](docs/nsh.md):** the optional `nsh` adapter binds queries to native Rust signals and unsubscribes on unmount. Available from Git, not in `0.1.3` on crates.io.
+- **[GPUI](https://github.com/AprilNEA/swr-rs/blob/master/docs/gpui.md):** the optional `gpui` and `gpui-pre` adapters run on GPUI's executors and expose query state as an entity.
+- **[Native Shell (NSH)](https://github.com/AprilNEA/swr-rs/blob/master/docs/nsh.md):** the optional `nsh` feature exposes [`swr-nsh`](https://docs.rs/swr-nsh) as `swr::nsh`. It binds queries to native Rust signals and unsubscribes on unmount.
 - **Other runtimes:** implement `Runtime` from [`swr-core`](https://docs.rs/swr-core) to supply a clock, tasks, and timers.
 
-[Development and testing](docs/development.md) · Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+[Development and testing](https://github.com/AprilNEA/swr-rs/blob/master/docs/development.md) · Licensed under [MIT](https://github.com/AprilNEA/swr-rs/blob/master/LICENSE-MIT) or [Apache-2.0](https://github.com/AprilNEA/swr-rs/blob/master/LICENSE-APACHE).

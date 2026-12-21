@@ -4,14 +4,13 @@ Use [NSH](https://nsh.dev)'s `resource` for a load that belongs to one view.
 Use `swr-nsh` when multiple views or Rust services should share cached data,
 in-flight requests, or invalidation by key.
 
-The adapter targets **native Rust** (Rust 1.97+, NSH 0.10.1). The `nsh` feature
-is available from Git, not in `swr 0.1.3` on crates.io. It does not require GPUI
-or the default `swr` features.
+The adapter targets **native Rust** (Rust 1.97+, NSH 0.10.1). Enable `nsh` on
+`swr` 0.1.4 or later. It does not require GPUI or the default `swr` features.
 
 ```toml
 [dependencies]
 nsh-core = "0.10.1"
-swr = { git = "https://github.com/AprilNEA/swr-rs", default-features = false, features = ["nsh"] }
+swr = { version = "0.1.4", default-features = false, features = ["nsh"] }
 ```
 
 ## Follow the selected account

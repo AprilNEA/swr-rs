@@ -67,7 +67,7 @@ and extend the entry's lifetime. Use `peek()` for a side-effect-free read.
 Explicit refreshes and interval ticks can run inside that window.
 
 **Waiting for a refresh:** `EnsureFresh` is not a way to join every running
-refresh. In 0.1.3, if you invalidate a recently written value and start a
+refresh. If you invalidate a recently written value and start a
 background refresh, a subsequent `EnsureFresh` can still return the previous
 value within its freshness window. To see the outcome, use a subscription,
 wait while `snapshot().is_validating` is true, then inspect `data` and `error`.
