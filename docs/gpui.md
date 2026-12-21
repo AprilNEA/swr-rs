@@ -27,6 +27,18 @@ gpui = "=0.2.2"
 Start the app with `gpui::Application::new()` and create the client with
 `swr::gpui::client(cx)`.
 
+On Linux, `gpui 0.2.2` pulls in `xattr 0.2.3`, which references `libc::ENOATTR`.
+If your build fails with `cannot find value ENOATTR` (reproduced with `libc`
+0.2.190–0.2.192), add this to the **application's** `Cargo.toml` and rebuild:
+
+```toml
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.189"
+```
+
+This workaround is specific to the official GPUI dependency chain. The `swr`
+crates don't pin `libc`.
+
 ### gpui-pre
 
 ```toml

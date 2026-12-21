@@ -111,7 +111,17 @@ reject_dependency() {
     fi
 }
 
-for features in '' nsh gpui gpui-pre gpui,gpui-pre; do
+# Run the two official GPUI cases last so only they use the Linux workaround.
+for features in '' nsh gpui-pre gpui gpui,gpui-pre; do
+    if [[ "$features" == gpui && "$(uname -s)" == Linux ]]; then
+        # GPUI 0.2.2 pulls in xattr 0.2.3, which uses libc::ENOATTR on Linux.
+        # Match the application workaround in docs/gpui.md, not a library pin.
+        cat >> "$manifest" <<'TOML'
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.189"
+TOML
+    fi
     tree=$(cargo tree --manifest-path "$manifest" --features "$features" --edges normal,build --prefix none)
     if [[ "$features" == nsh ]]; then
         grep -q '^nsh-core v' <<< "$tree"
