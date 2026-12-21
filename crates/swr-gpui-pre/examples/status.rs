@@ -38,7 +38,7 @@ impl StatusView {
                 ..QueryOptions::default()
             },
         );
-        let query = Query::new(client, handle, cx);
+        let query = Query::from_handle(handle, cx);
         cx.observe(query.state(), |_, _, cx| cx.notify()).detach();
         Self { query }
     }

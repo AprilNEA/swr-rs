@@ -23,7 +23,7 @@
 //! impl StatusView {
 //!     fn new(client: &SwrClient, cx: &mut Context<Self>) -> Self {
 //!         let handle = client.subscribe_eq(("status",), fetch_status, QueryOptions::default());
-//!         let query = Query::new(client, handle, cx);
+//!         let query = Query::from_handle(handle, cx);
 //!         cx.observe(query.state(), |_, _, cx| cx.notify()).detach();
 //!         Self { query }
 //!     }
@@ -46,8 +46,8 @@ use std::sync::Arc;
 
 use gpui::{App, AppContext as _, BackgroundExecutor, Entity, Task};
 use swr_core::{
-    Instant, MaybeSend, MaybeSync, QueryHandle, QueryKey, QueryState, Runtime, RuntimeFuture,
-    SwrClient, WeakSwrClient,
+    Instant, MaybeSend, MaybeSync, QueryHandle, QueryKey, QueryState, Revalidator, Runtime,
+    RuntimeFuture, SwrClient,
 };
 
 /// [`Runtime`] backed by GPUI's [`BackgroundExecutor`].
@@ -108,10 +108,10 @@ pub fn client(cx: &App) -> SwrClient {
 ///
 /// Dropping the `Query` cancels the watcher, which drops the underlying
 /// [`QueryHandle`] and unsubscribes (the entry then follows normal GC).
+#[must_use = "dropping the query cancels its watcher and unsubscribes from the query"]
 pub struct Query<T: 'static, E: 'static> {
     state: Entity<QueryState<T, E>>,
-    key: QueryKey,
-    client: WeakSwrClient,
+    revalidator: Revalidator,
     _watcher: Task<()>,
 }
 
@@ -121,8 +121,17 @@ where
     E: MaybeSend + MaybeSync + 'static,
 {
     /// Bind `handle` (from `subscribe`/`subscribe_eq`/`observe`) to GPUI.
-    pub fn new(client: &SwrClient, handle: QueryHandle<T, E>, cx: &mut App) -> Self {
-        let key = handle.key().clone();
+    ///
+    /// Compatibility entry point: `client` is ignored. Observation and refresh
+    /// always target the client that created `handle`, even if another client is
+    /// passed here. Prefer [`Self::from_handle`].
+    pub fn new(_client: &SwrClient, handle: QueryHandle<T, E>, cx: &mut App) -> Self {
+        Self::from_handle(handle, cx)
+    }
+
+    /// Bind `handle` to GPUI, deriving observation and refresh from its client.
+    pub fn from_handle(handle: QueryHandle<T, E>, cx: &mut App) -> Self {
+        let revalidator = handle.revalidator();
         let state = cx.new(|_| handle.snapshot());
         let weak_state = state.downgrade();
         let watcher = cx.spawn(async move |cx| {
@@ -142,8 +151,7 @@ where
         });
         Self {
             state,
-            key,
-            client: client.downgrade(),
+            revalidator,
             _watcher: watcher,
         }
     }
@@ -160,13 +168,11 @@ where
 
     /// Request a revalidation (deduplicated against in-flight requests).
     pub fn revalidate(&self) {
-        if let Some(client) = self.client.upgrade() {
-            client.revalidate_key(self.key.clone());
-        }
+        self.revalidator.revalidate();
     }
 
     /// The observed key.
     pub fn key(&self) -> &QueryKey {
-        &self.key
+        self.revalidator.key()
     }
 }

@@ -13,14 +13,17 @@ use tokio::sync::watch;
 
 use crate::Instant;
 use crate::erased::{ErasedCompare, ErasedFetcher, ErasedValue};
-use crate::key::{QueryKey, Segment};
-use crate::options::{MutateFlags, QueryOptions, ReadPolicy, SwrEvent};
+use crate::key::QueryKey;
+use crate::options::{QueryOptions, ReadPolicy, SwrEvent};
 use crate::snapshot::Snapshot;
 
 #[cfg(test)]
 mod proptests;
 #[cfg(test)]
 mod tests;
+mod write;
+
+pub(crate) use write::{Invalidation, MutationResult, MutationToken};
 
 /// Timer classes scheduled by the machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,19 +34,9 @@ pub(crate) enum TimerKind {
     Refresh,
 }
 
-/// Ticket returned by `MutateBegin`, consumed by `MutateCommit`/`MutateAbort`.
-#[derive(Clone, Debug)]
-pub(crate) struct MutationToken {
-    pub key: QueryKey,
-    /// Seq consumed by this mutation's optimistic write, if it made one.
-    /// Rollback compares `data_seq` against it.
-    pub written_seq: Option<u64>,
-}
-
 /// Input events.
 pub(crate) enum Event {
-    /// The read path of `fetch()`. A provided fetcher replaces the stored one
-    /// (last-wins).
+    /// The read path of `fetch()`. Only network-capable reads replace a fetcher.
     Read {
         key: QueryKey,
         policy: ReadPolicy,
@@ -91,21 +84,15 @@ pub(crate) enum Event {
         key: QueryKey,
         optimistic: Option<ErasedValue>,
     },
-    /// An async mutation finished.
-    MutateCommit {
+    /// A mutation finished or its future was dropped. Only the latest
+    /// ticket can change cache data or decide on a closing revalidation.
+    MutateEnd {
         token: MutationToken,
-        result: Result<Option<ErasedValue>, ErasedValue>,
-        flags: MutateFlags,
+        result: MutationResult,
+        revalidate: bool,
     },
-    /// The `mutate()` future was dropped before completion. Releases
-    /// `mutation_active` and rolls back like the error path, without writing
-    /// an error (cancel safety).
-    MutateAbort {
-        token: MutationToken,
-        flags: MutateFlags,
-    },
-    /// Prefix invalidation.
-    Invalidate { prefix: Vec<Segment> },
+    /// Mark one entry, one resource family, or a cross-type prefix stale.
+    Invalidate(Invalidation),
     /// Environment event broadcast (focus / online).
     Broadcast { ev: SwrEvent },
     /// A scheduled timer fired. Stale generations are ignored.
@@ -207,17 +194,6 @@ pub(crate) struct HandleOutput {
     pub effects: Vec<Effect>,
 }
 
-/// Rollback snapshot taken by an optimistic write.
-struct OptimisticSnapshot {
-    prev_data: Option<ErasedValue>,
-    prev_error: Option<ErasedValue>,
-    prev_data_seq: u64,
-    prev_updated_at: Option<Instant>,
-    /// Seq the optimistic value was written at; rollback requires
-    /// `data_seq == written_seq`.
-    written_seq: u64,
-}
-
 /// Option aggregation across active subscribers plus the latest read (OPT-*).
 #[derive(Default)]
 struct EntryOptions {
@@ -282,7 +258,7 @@ struct EntryCore {
     /// seq and commit into the wrong incarnation.
     incarnation: u64,
 
-    // ---- values ----
+    // ---- committed values (independent of the display overlay) ----
     data: Option<ErasedValue>,
     error: Option<ErasedValue>,
     data_seq: u64,
@@ -293,8 +269,11 @@ struct EntryCore {
     seq: u64,
     inflight: Option<u64>,
     mutation_active: usize,
-    invalidated: bool,
-    optimistic: Option<OptimisticSnapshot>,
+    /// Entry sequence at invalidation, to distinguish marks made before
+    /// the latest mutation from those made while it was running.
+    invalidated_at: Option<u64>,
+    optimistic: Option<ErasedValue>,
+    revalidate_after_mutation: bool,
 
     // ---- lifecycle ----
     subscribers: usize,
@@ -331,8 +310,9 @@ impl EntryCore {
             seq: 0,
             inflight: None,
             mutation_active: 0,
-            invalidated: false,
+            invalidated_at: None,
             optimistic: None,
+            revalidate_after_mutation: false,
             subscribers: 0,
             gc_gen: 0,
             refresh_gen: 0,
@@ -354,7 +334,8 @@ impl EntryCore {
     /// stale_time` overflows, e.g. `QueryOptions::immutable()`) means the
     /// entry never goes stale by time.
     fn is_stale(&self, stale_time: Duration, now: Instant) -> bool {
-        self.invalidated
+        self.optimistic.is_some()
+            || self.invalidated_at.is_some()
             || self.updated_at.is_none_or(|t| {
                 t.checked_add(stale_time)
                     .is_some_and(|deadline| now >= deadline)
@@ -372,15 +353,8 @@ impl EntryCore {
         self.inflight = None;
     }
 
-    /// `local_write!`.
-    fn local_write(&mut self, value: ErasedValue, now: Instant) {
-        self.seq += 1;
-        self.data = Some(value);
-        self.data_seq = self.seq;
-        self.updated_at = Some(now);
-        self.error = None;
-        self.invalidated = false;
-        self.inflight = None;
+    fn displayed(&self) -> Option<&ErasedValue> {
+        self.optimistic.as_ref().or(self.data.as_ref())
     }
 
     /// Entry is idle: eligible for the GC countdown.
@@ -390,7 +364,8 @@ impl EntryCore {
 
     fn build_snapshot(&self, version: u64) -> Snapshot {
         Snapshot {
-            data: self.data.clone(),
+            data: self.displayed().cloned(),
+            is_optimistic: self.optimistic.is_some(),
             error: self.error.clone(),
             data_seq: self.data_seq,
             error_seq: self.error_seq,
@@ -409,14 +384,14 @@ impl EntryCore {
 
 /// `start_fetch!`: consume a seq, mark it in flight, emit `StartFetch`.
 ///
-/// Also clears `invalidated`: the started fetch is the one converging the
+/// Also clears `invalidated_at`: the started fetch is the one converging the
 /// invalidation, and its own commit must find the flag already cleared (the
 /// mutation-closing revalidation makes the same move).
 fn start_fetch(e: &mut EntryCore, key: &QueryKey, ctx: &mut Ctx) -> u64 {
     debug_assert!(e.can_start_fetch(), "start_fetch! precondition violated");
     e.seq += 1;
     e.inflight = Some(e.seq);
-    e.invalidated = false;
+    e.invalidated_at = None;
     let fetcher = e
         .fetcher
         .clone()
@@ -483,7 +458,12 @@ impl Inner {
         }
     }
 
-    /// Sole entry point: feed one event, get the outcome plus effects.
+    /// No creation, registration, GC touch or other effects.
+    pub(crate) fn peek(&self, key: &QueryKey) -> Option<Snapshot> {
+        self.entries.get(key).map(EntryCore::snapshot_now)
+    }
+
+    /// Mutation entry point: feed one event, get the outcome plus effects.
     /// Pure and synchronous; the caller executes effects in order
     /// outside the lock.
     pub(crate) fn handle(&mut self, ev: Event, now: Instant) -> HandleOutput {
@@ -535,20 +515,16 @@ impl Inner {
             Event::MutateBegin { key, optimistic } => {
                 self.on_mutate_begin(key, optimistic, &mut ctx)
             }
-            Event::MutateCommit {
+            Event::MutateEnd {
                 token,
                 result,
-                flags,
+                revalidate,
             } => {
-                self.on_mutate_commit(token, result, flags, now, &mut ctx);
+                self.on_mutate_end(token, result, revalidate, now, &mut ctx);
                 Outcome::None
             }
-            Event::MutateAbort { token, flags } => {
-                self.on_mutate_abort(token, flags, &mut ctx);
-                Outcome::None
-            }
-            Event::Invalidate { prefix } => {
-                self.on_invalidate(&prefix, &mut ctx);
+            Event::Invalidate(scope) => {
+                self.on_invalidate(scope, &mut ctx);
                 Outcome::None
             }
             Event::Broadcast { ev } => {
@@ -606,12 +582,13 @@ impl Inner {
             let Some(e) = self.entries.get_mut(&key) else {
                 return Outcome::Read(ReadOutcome::Ready(Snapshot::empty()));
             };
-            // Last-wins fetcher replacement; the read's gc_time joins the GC aggregation.
-            if let Some(f) = fetcher {
-                e.fetcher = Some(f);
-            }
-            if let Some(c) = compare {
-                e.compare = Some(c);
+            // Preserve first registration on an observer-only entry, but a
+            // cache read must not redirect an existing subscription's I/O.
+            if e.fetcher.is_none() {
+                e.fetcher = fetcher;
+                if compare.is_some() {
+                    e.compare = compare;
+                }
             }
             e.opts.last_touch_gc_time = Some(opts.gc_time);
             ctx.mark_touched(&key);
@@ -629,78 +606,33 @@ impl Inner {
         e.opts.last_touch_gc_time = Some(opts.gc_time);
         ctx.mark_touched(&key);
 
-        let has_data = e.data.is_some();
+        // A displayed overlay is an SWR hit, never a fresh hit. Both a
+        // missing value and a stale EnsureFresh read take the same wait path.
         let stale = e.is_stale(opts.stale_time, now);
-        let read = match policy {
-            ReadPolicy::StaleWhileRevalidate => {
-                if has_data && !stale {
-                    // Fresh hit.
-                    ReadOutcome::Ready(e.snapshot_now())
-                } else if has_data {
-                    // Stale hit — refresh in the background if possible.
-                    if e.can_start_fetch() {
-                        start_fetch(e, &key, ctx);
-                        ctx.mark_notify(&key);
-                    }
-                    // Either way, return the stale snapshot now.
-                    ReadOutcome::Ready(e.snapshot_now())
-                } else if let Some(s) = e.inflight {
-                    // No data, join the in-flight request.
-                    ReadOutcome::Wait {
-                        target: s,
-                        rx: e.tx.subscribe(),
-                    }
-                } else if e.can_start_fetch() {
-                    // No data, start the first load.
-                    let s = start_fetch(e, &key, ctx);
-                    ctx.mark_notify(&key);
-                    ReadOutcome::Wait {
-                        target: s,
-                        rx: e.tx.subscribe(),
-                    }
-                } else if e.mutation_active > 0 {
-                    // Wait for the mutation to settle (or a later fetch).
-                    ReadOutcome::Wait {
-                        target: e.seq,
-                        rx: e.tx.subscribe(),
-                    }
-                } else {
-                    // No data and no fetcher.
-                    ReadOutcome::NoFetcher
-                }
+        if e.displayed().is_some() && (!stale || policy == ReadPolicy::StaleWhileRevalidate) {
+            if stale && e.can_start_fetch() {
+                start_fetch(e, &key, ctx);
+                ctx.mark_notify(&key);
             }
-            ReadPolicy::EnsureFresh => {
-                if has_data && !stale {
-                    // Fresh hit.
-                    ReadOutcome::Ready(e.snapshot_now())
-                } else if let Some(s) = e.inflight {
-                    // Join the in-flight request.
-                    ReadOutcome::Wait {
-                        target: s,
-                        rx: e.tx.subscribe(),
-                    }
-                } else if e.can_start_fetch() {
-                    // Start the fetch and wait for it.
-                    let s = start_fetch(e, &key, ctx);
-                    ctx.mark_notify(&key);
-                    ReadOutcome::Wait {
-                        target: s,
-                        rx: e.tx.subscribe(),
-                    }
-                } else if e.mutation_active > 0 {
-                    // Wait for the mutation to settle.
-                    ReadOutcome::Wait {
-                        target: e.seq,
-                        rx: e.tx.subscribe(),
-                    }
-                } else {
-                    // No data and no fetcher.
-                    ReadOutcome::NoFetcher
-                }
-            }
-            ReadPolicy::CacheOnly => unreachable!("handled above"),
+            return Outcome::Read(ReadOutcome::Ready(e.snapshot_now()));
+        }
+        let target = if let Some(seq) = e.inflight {
+            seq
+        } else if e.can_start_fetch() {
+            ctx.mark_notify(&key);
+            start_fetch(e, &key, ctx)
+        } else if e.mutation_active > 0 {
+            // A previous writer may already have populated data at e.seq
+            // while a superseded mutation still holds the flight gate. That
+            // stale data must not immediately satisfy this new wait.
+            e.seq + 1
+        } else {
+            return Outcome::Read(ReadOutcome::NoFetcher);
         };
-        Outcome::Read(read)
+        Outcome::Read(ReadOutcome::Wait {
+            target,
+            rx: e.tx.subscribe(),
+        })
     }
 
     /// A `QueryHandle` subscription is being created.
@@ -808,8 +740,8 @@ impl Inner {
         // The commit lands.
         debug_assert_eq!(e.seq, seq, "inflight seq must equal the entry seq");
         debug_assert!(
-            !e.invalidated,
-            "invalidated must be false on the commit-apply path"
+            e.invalidated_at.is_none(),
+            "an invalidated flight cannot commit"
         );
         // structural sharing. When a comparator says the new
         // value equals the current one, keep the old `Arc` (so subscribers can
@@ -828,6 +760,7 @@ impl Inner {
         e.data_seq = seq;
         e.updated_at = Some(now);
         e.error = None;
+        e.error_seq = 0;
         e.inflight = None;
         e.optimistic = None;
         ctx.mark_touched(key);
@@ -864,152 +797,6 @@ impl Inner {
         ctx.mark_touched(key);
         ctx.mark_notify(key);
         ctx.mark_refresh_changed(key);
-    }
-
-    /// A synchronous local write.
-    fn on_mutate_set(&mut self, key: QueryKey, value: ErasedValue, now: Instant, ctx: &mut Ctx) {
-        let e = self.entry_or_create(&key);
-        ctx.mark_touched(&key);
-        e.local_write(value, now);
-        e.optimistic = None;
-        ctx.mark_notify(&key);
-    }
-
-    /// An async mutation begins.
-    fn on_mutate_begin(
-        &mut self,
-        key: QueryKey,
-        optimistic: Option<ErasedValue>,
-        ctx: &mut Ctx,
-    ) -> Outcome {
-        let e = self.entry_or_create(&key);
-        ctx.mark_touched(&key);
-        // The is_mutating flip must notify — wait loops depend on it.
-        e.mutation_active += 1;
-        e.discard_flight();
-        ctx.mark_notify(&key);
-        let mut written_seq = None;
-        if let Some(value) = optimistic {
-            // Snapshot the previous state, then write the optimistic
-            // value. `updated_at` stays put: optimistic values never count as
-            // fresh.
-            e.seq += 1;
-            e.optimistic = Some(OptimisticSnapshot {
-                prev_data: e.data.take(),
-                prev_error: e.error.clone(),
-                prev_data_seq: e.data_seq,
-                prev_updated_at: e.updated_at,
-                written_seq: e.seq,
-            });
-            e.data = Some(value);
-            e.data_seq = e.seq;
-            written_seq = Some(e.seq);
-        }
-        Outcome::Mutation(MutationToken { key, written_seq })
-    }
-
-    /// An async mutation finished. Steps run in order; they are not
-    /// mutually exclusive guards.
-    fn on_mutate_commit(
-        &mut self,
-        token: MutationToken,
-        result: Result<Option<ErasedValue>, ErasedValue>,
-        flags: MutateFlags,
-        now: Instant,
-        ctx: &mut Ctx,
-    ) {
-        let key = token.key.clone();
-        let Some(e) = self.entries.get_mut(&key) else {
-            debug_assert!(
-                false,
-                "MutateCommit on removed entry: active mutations block GC"
-            );
-            return;
-        };
-        ctx.mark_touched(&key);
-        debug_assert!(e.mutation_active > 0, "MutateCommit without MutateBegin");
-        e.mutation_active = e.mutation_active.saturating_sub(1);
-        // Apply the result.
-        match result {
-            Ok(Some(value)) if flags.populate => {
-                e.local_write(value, now);
-                e.optimistic = None;
-                ctx.mark_notify(&key);
-            }
-            Ok(_) => {
-                // The optimistic value stays as the current value; step 3's
-                // revalidation converges the truth. Only this mutation's own
-                // snapshot is dropped (single-slot policy).
-                clear_own_optimistic(e, &token);
-            }
-            Err(error) => {
-                // Mutation errors never write error_seq: they belong
-                // to the mutate() caller, not to waiting readers.
-                e.error = Some(error);
-                ctx.mark_notify(&key);
-                rollback_if_unclobbered(e, &token, flags.rollback_on_error);
-            }
-        }
-        // The closing revalidation.
-        finish_mutation(e, &key, flags.revalidate, ctx);
-        // Always notify — the is_mutating flip back to false is the
-        // wake-up the wait loop relies on. Duplicate notifies in one batch
-        // merge into one.
-        ctx.mark_notify(&key);
-    }
-
-    /// `MutateAbort`: the mutation error path without an error to record.
-    fn on_mutate_abort(&mut self, token: MutationToken, flags: MutateFlags, ctx: &mut Ctx) {
-        let key = token.key.clone();
-        let Some(e) = self.entries.get_mut(&key) else {
-            debug_assert!(
-                false,
-                "MutateAbort on removed entry: active mutations block GC"
-            );
-            return;
-        };
-        ctx.mark_touched(&key);
-        debug_assert!(e.mutation_active > 0, "MutateAbort without MutateBegin");
-        e.mutation_active = e.mutation_active.saturating_sub(1);
-        rollback_if_unclobbered(e, &token, flags.rollback_on_error);
-        finish_mutation(e, &key, flags.revalidate, ctx);
-        ctx.mark_notify(&key);
-    }
-
-    /// Prefix invalidation.
-    fn on_invalidate(&mut self, prefix: &[Segment], ctx: &mut Ctx) {
-        // v1 prefix matching is an O(n) scan over the table.
-        let keys: Vec<QueryKey> = self
-            .entries
-            .keys()
-            .filter(|k| k.matches_prefix(prefix))
-            .cloned()
-            .collect();
-        for key in keys {
-            let e = self
-                .entries
-                .get_mut(&key)
-                .expect("key collected from the table above");
-            ctx.mark_touched(&key);
-            // During a mutation, only mark; the mutation-closing revalidation converges later.
-            if e.mutation_active > 0 {
-                e.invalidated = true;
-                continue;
-            }
-            // Mark dirty; discard any in-flight request.
-            e.invalidated = true;
-            if e.inflight.is_some() {
-                e.discard_flight();
-            }
-            ctx.mark_notify(&key);
-            // Active entries with a fetcher refetch immediately.
-            if e.is_active() && e.fetcher.is_some() {
-                start_fetch(e, &key, ctx);
-                ctx.mark_notify(&key);
-            }
-            // Entries without subscribers stay marked; the next Read/Subscribe
-            // sees them stale and fetches then.
-        }
     }
 
     /// An environment event broadcast.
@@ -1170,48 +957,5 @@ impl Inner {
     #[cfg(test)]
     pub(crate) fn remove_entry_for_test(&mut self, key: &QueryKey) {
         self.entries.remove(key);
-    }
-}
-
-/// Drop this mutation's own optimistic snapshot, leaving another mutation's
-/// snapshot in place (single-slot policy).
-fn clear_own_optimistic(e: &mut EntryCore, token: &MutationToken) {
-    let Some(ws) = token.written_seq else {
-        return;
-    };
-    if e.optimistic.as_ref().is_some_and(|s| s.written_seq == ws) {
-        e.optimistic = None;
-    }
-}
-
-/// Error-path rollback: roll back only when this mutation's optimistic
-/// write is still the latest write (`data_seq == written_seq`); otherwise the
-/// later write wins and the snapshot is dropped.
-fn rollback_if_unclobbered(e: &mut EntryCore, token: &MutationToken, rollback_on_error: bool) {
-    let Some(ws) = token.written_seq else {
-        return;
-    };
-    if !e.optimistic.as_ref().is_some_and(|s| s.written_seq == ws) {
-        // The slot belongs to a later mutation (or was cleared by a local
-        // write); data_seq has moved past ws either way — skip.
-        return;
-    }
-    let snap = e.optimistic.take().expect("checked above");
-    if rollback_on_error && e.data_seq == ws {
-        e.data = snap.prev_data;
-        e.error = snap.prev_error;
-        e.data_seq = snap.prev_data_seq;
-        e.updated_at = snap.prev_updated_at;
-    }
-    // Otherwise a later write wins; the snapshot is dropped either way.
-}
-
-/// Once the last concurrent mutation is out, revalidate (or
-/// converge a deferred invalidation).
-fn finish_mutation(e: &mut EntryCore, key: &QueryKey, revalidate: bool, ctx: &mut Ctx) {
-    if e.mutation_active == 0 && (revalidate || e.invalidated) && e.can_start_fetch() {
-        // `start_fetch` clears `invalidated`; this refresh converges it.
-        start_fetch(e, key, ctx);
-        ctx.mark_notify(key);
     }
 }

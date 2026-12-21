@@ -38,6 +38,88 @@ runtimes and UI frameworks plug in as thin layers.
 
 ## Usage
 
+### Typed resources
+
+If several call sites share a query, define its key, data and read error once.
+Implement `RemoteResource` only for resources that can load themselves.
+
+```rust
+use swr::{CacheWrite, IntoSegments, ReadPolicy, RemoteResource, Resource};
+
+#[derive(Clone)]
+struct UserName { tenant: u64, id: u64 }
+
+impl Resource for UserName {
+    type Data = String;
+    type ReadError = std::io::Error;
+
+    fn segments(&self) -> impl IntoSegments {
+        ("user", self.tenant, self.id)
+    }
+}
+
+impl RemoteResource for UserName {
+    async fn load(self) -> Result<String, Self::ReadError> {
+        Ok(format!("user-{}", self.id))
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let client = swr::client();
+    let user = client.resource(UserName { tenant: 3, id: 1 });
+    let name = user.fetch(ReadPolicy::StaleWhileRevalidate).await.unwrap();
+    let view = user.observe(Default::default());
+    assert_eq!(view.snapshot().data.as_ref(), Some(&name));
+
+    // The command returns a revision. Only the name goes into the cache.
+    let revision = user.mutate(Some("renaming…".to_owned()), async {
+        Ok::<_, &'static str>((42u64, CacheWrite::Replace("April".to_owned())))
+    }).await.unwrap();
+    assert_eq!(revision, 42);
+    assert_eq!(user.peek().unwrap().data.unwrap().as_str(), "April");
+}
+```
+
+Run `cargo run -p swr --example quickstart`. The resource type separates
+families even when data, errors and segments match. Include every dynamic
+input (tenant, account, locale, filters) in `segments` or use separate clients.
+Migrating a raw key to a resource starts a **distinct** cache entry.
+
+| Operation | Contract |
+|---|---|
+| `user.peek()` | Synchronous snapshot, no registration, I/O or GC touch. `None` means no entry. |
+| `user.observe(opts)` | Read-only `Observer<UserName>`. No explicit refresh; subscription options may trigger automatic refresh if a loader exists. |
+| `user.subscribe(opts)` | Remote resources only. Registers the resource loader and returns a `QueryHandle` with `revalidate()`. Keep the handle alive to stay subscribed. |
+| `user.invalidate()` | Only this resource and parameter set. Active entries with a loader refetch; idle entries stay stale. |
+| `client.invalidate_family::<UserName>()` | All parameter sets of this resource type in this client. |
+| `client.invalidate("user")` | Raw segment prefix across resource families **and** dynamic keys. Signed and unsigned segments are distinct. |
+
+### Consistency
+
+Only the latest write **started** for an entry can commit or roll back. An
+async write starts on first poll. A later `set` also supersedes a pending
+mutation. Superseded commands still return their own results to their callers.
+While writes overlap, refresh waits for the last outstanding writer to finish.
+
+`Binding::mutate` accepts an optional optimistic value. On success, return a
+receipt plus `CacheWrite::Replace(data)`, `KeepCommitted` or `Invalidate`.
+Failure or cancellation removes the overlay without putting a command error
+in the query's read-error slot. Optimistic values are visible to observers and
+stale-while-revalidate reads, but never satisfy `EnsureFresh`.
+
+`QueryOptions::stale_time` is a freshness window, not SWR's `dedupingInterval`.
+Concurrent reads share the same flight. Periodic and explicit refreshes can
+run within the freshness window.
+
+### Dynamic keys
+
+Strings, tuples, custom `IntoQueryKey` implementations and per-call fetchers
+remain available. The client binds dynamic keys to the actual `(T, E)` types.
+Normal reads and subscriptions replace the loader. A `CacheOnly` hit may
+register the first loader but never replaces one; use `client.peek` for a
+side-effect-free inspection.
+
 ```rust
 use swr::ReadPolicy;
 
@@ -87,8 +169,8 @@ cargo run -p swr-runtime-tokio --example bff
 
 | Adapter | Facade feature / module | Tested registry backend | Library requirement |
 |---|---|---|---|
-| `swr-gpui 0.1.2` | `gpui` / `swr::gpui` | `gpui 0.2.2` | `^0.2.2` |
-| `swr-gpui-pre 0.1.0` | `gpui-pre` / `swr::gpui_pre` | `gpui-pre 0.3.4` | `^0.3.4` |
+| `swr-gpui 0.1.3` | `gpui` / `swr::gpui` | `gpui 0.2.2` | `^0.2.2` |
+| `swr-gpui-pre 0.1.1` | `gpui-pre` / `swr::gpui_pre` | `gpui-pre 0.3.4` | `^0.3.4` |
 
 The bindings are deliberately independent. Cache state, deduplication, refresh,
 and GC remain in `swr-core`; its existing `Runtime` owns clock/spawn/timers.
@@ -96,12 +178,16 @@ Neither binding starts a platform application or adds another runtime layer.
 Their normal GPUI dependencies disable default features. Applications choose
 platform features; tests explicitly enable `test-support`.
 
+Use `Query::from_handle(handle, cx)` in either adapter. The watcher and
+`handle.revalidator()` refer to the same client and key. The compatibility
+constructor `Query::new(&client, handle, cx)` now ignores its client argument.
+
 Pin the application backend exactly and commit its lockfile. For the official
 registry route:
 
 ```toml
 [dependencies]
-swr = { version = "0.1.2", default-features = false, features = ["gpui"] }
+swr = { version = "0.1.3", default-features = false, features = ["gpui"] }
 gpui = "=0.2.2"
 ```
 
@@ -109,7 +195,7 @@ Use `swr::gpui::client(cx)` and `gpui::Application::new()`. For the pre route:
 
 ```toml
 [dependencies]
-swr = { version = "0.1.2", default-features = false, features = ["gpui-pre"] }
+swr = { version = "0.1.3", default-features = false, features = ["gpui-pre"] }
 gpui = { package = "gpui-pre", version = "=0.3.4", default-features = false }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.4", features = ["font-kit", "wayland", "x11"] }
 ```
@@ -198,4 +284,13 @@ cargo check -p swr-core -p swr-runtime-web --target wasm32-unknown-unknown
 # wasm-bindgen version, plus Node for smoke.rs / a browser for browser.rs
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
   cargo test -p swr-runtime-web --target wasm32-unknown-unknown --test smoke
+```
+
+On macOS without Xcode's optional Metal Toolchain, run the adapter tests
+separately with runtime shader compilation. The feature belongs to a different
+dependency in each binding:
+
+```sh
+cargo test --locked -p swr-gpui --test gpui --features gpui/runtime_shaders
+cargo test --locked -p swr-gpui-pre --test gpui --features gpui_platform/runtime_shaders
 ```

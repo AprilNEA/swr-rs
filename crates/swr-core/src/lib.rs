@@ -4,6 +4,9 @@
 //! updates, GC — live in one pure synchronous state machine; a thin
 //! async shell executes its effects.
 //!
+//! Use [`SwrClient::resource`] to bind a domain type to its own cache namespace,
+//! data, error and loading strategy. The dynamic API also accepts raw keys:
+//!
 //! ```no_run
 //! # async fn demo(runtime: std::sync::Arc<dyn swr_core::Runtime>) {
 //! use swr_core::{ReadPolicy, SwrClient};
@@ -51,14 +54,14 @@ mod integration_tests;
 /// backed by the Performance API.
 pub use web_time::Instant;
 
-pub use client::{SwrClient, SwrClientBuilder, WeakSwrClient};
+pub use client::{Binding, RemoteResource, Resource, SwrClient, SwrClientBuilder, WeakSwrClient};
 pub use erased::{BoxedFuture, ErasedValue};
 pub use error::{Closed, FetchError};
 pub use fetcher::Fetcher;
-pub use handle::QueryHandle;
+pub use handle::{Observer, QueryHandle, Revalidator};
 pub use key::{IntoKeyPrefix, IntoQueryKey, IntoSegment, IntoSegments, QueryKey, Segment};
 pub use marker::{MaybeSend, MaybeSync};
-pub use options::{MutateOptions, QueryOptions, ReadPolicy, SwrEvent};
+pub use options::{CacheWrite, MutateOptions, QueryOptions, ReadPolicy, SwrEvent};
 pub use retry::{Retry, RetryPolicy};
 pub use runtime::{Runtime, RuntimeFuture};
 pub use snapshot::{QueryState, Snapshot};

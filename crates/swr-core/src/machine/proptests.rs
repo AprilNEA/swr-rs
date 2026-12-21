@@ -12,6 +12,7 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::erased::BoxedFuture;
+use crate::{CacheWrite, Segment};
 
 fn test_fetcher() -> ErasedFetcher {
     Arc::new(|_key: QueryKey| {
@@ -110,11 +111,16 @@ fn check_invariants(inner: &Inner) {
                 "no flight during a mutation for {k:?}"
             );
         }
-        if let Some(snap) = &e.optimistic {
-            assert!(
-                snap.written_seq <= e.seq,
-                "optimistic seq bounded for {k:?}"
-            );
+        if e.optimistic.is_some() {
+            assert!(e.data_seq < e.seq, "overlay cannot be committed for {k:?}");
+            assert!(e.is_stale(Duration::MAX, Instant::now()));
+        }
+        assert_eq!(e.data.is_some(), e.data_seq != 0);
+        if e.error_seq != 0 {
+            assert!(e.error.is_some());
+        }
+        if e.revalidate_after_mutation {
+            assert!(e.mutation_active > 0);
         }
     }
 }
@@ -138,12 +144,6 @@ proptest! {
         let mut pending_fetches: Vec<(u64, u64)> = Vec::new();
         let mut subs: Vec<u64> = Vec::new();
         let mut tokens: Vec<MutationToken> = Vec::new();
-        let flags = |rollback_on_error, populate, revalidate| MutateFlags {
-            rollback_on_error,
-            populate,
-            revalidate,
-        };
-
         for op in ops {
             let ev = match op {
                 Op::Read(p) => Event::Read {
@@ -212,28 +212,29 @@ proptest! {
                 },
                 Op::MutateCommit { pick: p, ok, some, rollback, populate, revalidate } => {
                     match pick(&mut tokens, p) {
-                        Some(token) => Event::MutateCommit {
+                        Some(token) => Event::MutateEnd {
                             token,
-                            result: if ok {
-                                Ok(some.then(|| Arc::new(1u32) as ErasedValue))
+                            result: if !ok {
+                                MutationResult::Failed { error: Some(Arc::new("e".to_string())), rollback }
+                            } else if some && populate {
+                                MutationResult::Write(CacheWrite::Replace(Arc::new(1u32)))
                             } else {
-                                Err(Arc::new("e".to_string()) as ErasedValue)
+                                MutationResult::KeepDisplayed
                             },
-                            flags: flags(rollback, populate, revalidate),
+                            revalidate,
                         },
                         None => continue,
                     }
                 }
                 Op::MutateAbort { pick: p, rollback } => match pick(&mut tokens, p) {
-                    Some(token) => Event::MutateAbort {
+                    Some(token) => Event::MutateEnd {
                         token,
-                        flags: flags(rollback, true, true),
+                        result: MutationResult::Failed { error: None, rollback },
+                        revalidate: true,
                     },
                     None => continue,
                 },
-                Op::Invalidate => Event::Invalidate {
-                    prefix: vec![Segment::Str("k".into())],
-                },
+                Op::Invalidate => Event::Invalidate(Invalidation::Prefix(vec![Segment::Str("k".into())])),
                 Op::Broadcast(focus) => Event::Broadcast {
                     ev: if focus { SwrEvent::Focus } else { SwrEvent::Online },
                 },

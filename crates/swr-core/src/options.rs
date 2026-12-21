@@ -10,16 +10,21 @@ pub enum ReadPolicy {
     /// data, wait for the first result. The default.
     #[default]
     StaleWhileRevalidate,
-    /// Wait for a complete result — or local write — no older than this call.
+    /// Return a fresh, committed hit or wait for a fetch or authoritative
+    /// local write. Never return an optimistic value, even on a fresh hit.
     EnsureFresh,
-    /// Read the cache only; never start a request.
+    /// Never start a request or replace an existing fetcher. A hit still
+    /// touches GC and can register the first fetcher. For a side-effect-free
+    /// snapshot use [`SwrClient::peek`](crate::SwrClient::peek).
     CacheOnly,
 }
 
 /// Per-query options, aggregated across an entry's active subscribers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryOptions {
-    /// Freshness window. Absorbs SWR's `dedupingInterval`.
+    /// Freshness window for reads, subscriptions and environment events.
+    /// Not a deduplication interval: concurrent reads share an in-flight
+    /// request, and explicit refreshes and timer ticks bypass this window.
     /// Default: 2 seconds.
     pub stale_time: Duration,
     /// Delay before an idle entry is garbage-collected. Default: 300 seconds.
@@ -99,20 +104,14 @@ pub enum SwrEvent {
     Online,
 }
 
-/// The non-generic part of [`MutateOptions`], carried through mutation events.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct MutateFlags {
-    pub rollback_on_error: bool,
-    pub populate: bool,
-    pub revalidate: bool,
-}
-
-impl<T> From<&MutateOptions<T>> for MutateFlags {
-    fn from(opts: &MutateOptions<T>) -> Self {
-        Self {
-            rollback_on_error: opts.rollback_on_error,
-            populate: opts.populate,
-            revalidate: opts.revalidate,
-        }
-    }
+/// How a successful [`Binding::mutate`](crate::Binding::mutate) affects
+/// the cache, independently of what the command returns to its caller.
+#[derive(Debug)]
+pub enum CacheWrite<T> {
+    /// Remove the optimistic overlay without changing committed data or age.
+    KeepCommitted,
+    /// Install an authoritative value and mark it fresh.
+    Replace(T),
+    /// Remove the overlay and mark the entry stale. Active queries refetch.
+    Invalidate,
 }

@@ -8,6 +8,8 @@ use std::any::TypeId;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::Resource;
+
 /// One structured segment of a [`QueryKey`].
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Segment {
@@ -23,13 +25,13 @@ pub enum Segment {
     Bytes(Arc<[u8]>),
 }
 
-/// Structured cache key: value-type pair id plus ordered segments.
+/// Structured cache key: a type namespace plus ordered segments.
 ///
-/// Identity is full equality of `(type_id, segments)`. The same segments
-/// under different value types are different — and mutually safe — entries.
+/// Dynamic keys use the pair `(T, E)`. A [`Resource`] has its own namespace,
+/// even when its segments and value types coincide with a dynamic key.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct QueryKey {
-    /// `TypeId` of the value pair `(T, E)`; guarantees downcasts never fail.
+    /// Computed by the library, never trusted across the public trait boundary.
     type_id: TypeId,
     /// Structured segments; prefix matching operates on these.
     segments: Arc<[Segment]>,
@@ -42,6 +44,31 @@ impl QueryKey {
             type_id: TypeId::of::<(T, E)>(),
             segments: segments.into_segments().into(),
         }
+    }
+
+    pub(crate) fn dynamic<T: 'static, E: 'static>(key: impl IntoQueryKey<T, E>) -> Self {
+        // A custom implementation may return a key for unrelated value types
+        // or even clone a resource handle's key. Only reuse its segments.
+        Self {
+            type_id: TypeId::of::<(T, E)>(),
+            segments: key.into_query_key().segments,
+        }
+    }
+
+    pub(crate) fn resource<Q: Resource>(resource: &Q) -> Self {
+        Self {
+            type_id: Self::family::<Q>(),
+            segments: resource.segments().into_segments().into(),
+        }
+    }
+
+    pub(crate) fn family<Q: Resource>() -> TypeId {
+        // A triple can never alias a dynamic key's pair.
+        TypeId::of::<(Q, Q::Data, Q::ReadError)>()
+    }
+
+    pub(crate) fn belongs_to(&self, family: TypeId) -> bool {
+        self.type_id == family
     }
 
     /// The ordered segments of this key.
@@ -181,7 +208,9 @@ impl_tuple_segments!(A, B, C, D, E, F);
 impl_tuple_segments!(A, B, C, D, E, F, G);
 impl_tuple_segments!(A, B, C, D, E, F, G, H);
 
-/// User-side key construction, binding segments to the value types `(T, E)`.
+/// User-side key construction for the dynamic API. The client takes the
+/// segments from the result and always supplies the actual `(T, E)` identity.
+/// Use a [`Resource`] to additionally isolate keys by domain type.
 pub trait IntoQueryKey<T: 'static, E: 'static> {
     /// Performs the conversion.
     fn into_query_key(self) -> QueryKey;

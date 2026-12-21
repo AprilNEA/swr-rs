@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::erased::{BoxedFuture, erased_eq};
+use crate::{CacheWrite, Segment};
 
 fn test_fetcher() -> ErasedFetcher {
     Arc::new(|_key: QueryKey| {
@@ -32,14 +33,6 @@ fn as_u32(v: &ErasedValue) -> u32 {
 
 fn key(name: &str) -> QueryKey {
     QueryKey::new::<u32, String>(name)
-}
-
-fn flags(rollback_on_error: bool, populate: bool, revalidate: bool) -> MutateFlags {
-    MutateFlags {
-        rollback_on_error,
-        populate,
-        revalidate,
-    }
 }
 
 /// Effects helpers.
@@ -102,7 +95,7 @@ impl Machine {
     }
 
     fn data_u32(&self, key: &QueryKey) -> Option<u32> {
-        self.entry(key).data.as_ref().map(as_u32)
+        self.entry(key).displayed().map(as_u32)
     }
 
     fn read(&mut self, key: &QueryKey, policy: ReadPolicy) -> HandleOutput {
@@ -251,9 +244,9 @@ fn out_of_order_after_invalidate() {
     let (_, out) = m.subscribe(&k, QueryOptions::default());
     assert_eq!(start_fetch_seqs(&out.effects), [1]);
 
-    let out = m.handle(Event::Invalidate {
-        prefix: vec![Segment::Str("a".into())],
-    });
+    let out = m.handle(Event::Invalidate(Invalidation::Prefix(vec![Segment::Str(
+        "a".into(),
+    )])));
     // discard_flight consumed seq 2; the refetch is seq 3.
     assert_eq!(start_fetch_seqs(&out.effects), [3]);
     assert_eq!(
@@ -269,7 +262,7 @@ fn out_of_order_after_invalidate() {
     m.commit_ok(&k, 3, 20);
     let e = m.entry(&k);
     assert_eq!(m.data_u32(&k), Some(20));
-    assert!(!e.invalidated);
+    assert!(e.invalidated_at.is_none());
     assert!(e.inflight.is_none());
 }
 
@@ -280,19 +273,26 @@ fn rollback_collision() {
     let mut m = Machine::new();
     let k = key("a");
     let (token, _) = m.mutate_begin(&k, Some(1));
-    assert_eq!(token.written_seq, Some(2));
+    assert_eq!(token.seq, 1);
 
     m.mutate_set(&k, 5);
-    let out = m.handle(Event::MutateCommit {
+    let out = m.handle(Event::MutateEnd {
         token,
-        result: Err(err("boom")),
-        flags: flags(true, true, false),
+        result: MutationResult::Failed {
+            error: Some(err("boom")),
+            rollback: true,
+        },
+        revalidate: false,
     });
     assert_eq!(notify_count(&out.effects), 1);
 
     let e = m.entry(&k);
     assert_eq!(m.data_u32(&k), Some(5), "later write wins; no rollback");
-    assert_eq!(e.data_seq, 3);
+    assert_eq!(e.data_seq, 2);
+    assert!(
+        e.error.is_none(),
+        "a superseded failure did not publish an error"
+    );
     assert!(e.optimistic.is_none());
     assert_eq!(e.mutation_active, 0);
 }
@@ -309,16 +309,25 @@ fn normal_rollback() {
 
     let (token, _) = m.mutate_begin(&k, Some(9));
     assert_eq!(m.data_u32(&k), Some(9), "optimistic value visible");
+    assert_eq!(m.entry(&k).data.as_ref().map(as_u32), Some(1));
+    assert_eq!(
+        m.entry(&k).data_seq,
+        1,
+        "optimism never advances the committed sequence"
+    );
     assert_eq!(
         m.entry(&k).updated_at,
         t0,
         "optimistic write keeps updated_at"
     );
 
-    let out = m.handle(Event::MutateCommit {
+    let out = m.handle(Event::MutateEnd {
         token,
-        result: Err(err("boom")),
-        flags: flags(true, true, false),
+        result: MutationResult::Failed {
+            error: Some(err("boom")),
+            rollback: true,
+        },
+        revalidate: false,
     });
     assert_eq!(notify_count(&out.effects), 1);
 
@@ -344,10 +353,10 @@ fn mutation_blocks_commit_then_populates() {
     assert!(out.effects.is_empty(), "commit during mutation dropped");
     assert_eq!(m.data_u32(&k), None);
 
-    let out = m.handle(Event::MutateCommit {
+    let out = m.handle(Event::MutateEnd {
         token,
-        result: Ok(Some(val(42))),
-        flags: flags(true, true, true),
+        result: MutationResult::Write(CacheWrite::Replace(val(42))),
+        revalidate: true,
     });
     assert_eq!(m.data_u32(&k), Some(42));
     let fetches = start_fetch_seqs(&out.effects);
@@ -519,9 +528,9 @@ fn prefix_invalidation_across_types() {
         value: Arc::new("hello".to_string()),
     });
 
-    let out = m.handle(Event::Invalidate {
-        prefix: vec![Segment::Str("user".into())],
-    });
+    let out = m.handle(Event::Invalidate(Invalidation::Prefix(vec![Segment::Str(
+        "user".into(),
+    )])));
     assert_eq!(
         start_fetch_seqs(&out.effects).len(),
         1,
@@ -530,9 +539,12 @@ fn prefix_invalidation_across_types() {
 
     let ea = m.entry(&ka);
     assert!(ea.inflight.is_some(), "active entry refetching");
-    assert!(!ea.invalidated, "refetch converges the invalidation");
+    assert!(
+        ea.invalidated_at.is_none(),
+        "refetch converges the invalidation"
+    );
     let eb = m.entry(&kb);
-    assert!(eb.invalidated, "idle entry stays marked");
+    assert!(eb.invalidated_at.is_some(), "idle entry stays marked");
     assert!(eb.inflight.is_none());
 }
 
@@ -594,10 +606,13 @@ fn effect_order_and_merge() {
     let (token, _) = m.mutate_begin(&k, Some(2));
     // Err + rollback + revalidate: error write, rollback, is_mutating flip and
     // fetch start all in one batch.
-    let out = m.handle(Event::MutateCommit {
+    let out = m.handle(Event::MutateEnd {
         token,
-        result: Err(err("boom")),
-        flags: flags(true, true, true),
+        result: MutationResult::Failed {
+            error: Some(err("boom")),
+            rollback: true,
+        },
+        revalidate: true,
     });
     assert_eq!(notify_count(&out.effects), 1, "one merged notify per batch");
     let fetch_idx = out

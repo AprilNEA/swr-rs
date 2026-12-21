@@ -11,9 +11,9 @@ use crate::marker::{MaybeSend, MaybeSync};
 /// closure implements it via the blanket impl, so plain closures like
 /// `|id| async move { api.load(id).await }` work directly.
 ///
-/// The fetcher provided to each `fetch()`/`subscribe()` call replaces
-/// the stored one (last-wins). Using fetchers with different behavior for the
-/// same key is a caller error the library does not detect.
+/// Normal `fetch()`/`subscribe()` calls replace the stored fetcher (last-wins);
+/// a `CacheOnly` hit only fills an empty slot. Use a [`RemoteResource`](crate::RemoteResource)
+/// to define one loading strategy instead of passing closures at each call site.
 pub trait Fetcher<K, T, E>: MaybeSend + MaybeSync + 'static {
     /// The future returned by [`Fetcher::fetch`].
     type Future: Future<Output = Result<T, E>> + MaybeSend + 'static;

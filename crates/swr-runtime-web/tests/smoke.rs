@@ -6,7 +6,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use swr_core::{QueryOptions, ReadPolicy, SwrClient};
+use swr_core::{
+    CacheWrite, IntoSegments, QueryOptions, ReadPolicy, RemoteResource, Resource, SwrClient,
+};
 use swr_runtime_web::WebRuntime;
 use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -74,4 +76,42 @@ async fn timers_fire_on_the_event_loop() {
         matches!(miss, Err(swr_core::FetchError::Miss)),
         "entry garbage-collected via the setTimeout-backed sleep"
     );
+}
+
+/// The resource, its future and the stored value may all be non-Send on wasm.
+#[wasm_bindgen_test]
+async fn local_resource_future_and_write_receipt() {
+    use std::rc::Rc;
+
+    #[derive(Clone)]
+    struct Label(Rc<str>);
+
+    impl Resource for Label {
+        type Data = Rc<str>;
+        type ReadError = ();
+
+        fn segments(&self) -> impl IntoSegments {
+            ("label", self.0.as_ref())
+        }
+    }
+
+    impl RemoteResource for Label {
+        async fn load(self) -> Result<Rc<str>, ()> {
+            Ok(self.0)
+        }
+    }
+
+    let client = test_client();
+    let label = client.resource(Label("initial".into()));
+    let data = label.fetch(ReadPolicy::EnsureFresh).await.unwrap();
+    assert_eq!(&**data, "initial");
+    let receipt = label
+        .mutate(Some("pending".into()), async {
+            assert_eq!(&**label.peek().unwrap().data.unwrap(), "pending");
+            Ok::<_, &'static str>((42, CacheWrite::Replace("saved".into())))
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt, 42);
+    assert_eq!(&**label.peek().unwrap().data.unwrap(), "saved");
 }

@@ -22,10 +22,10 @@ gpui = ["swr/gpui", "dep:swr-gpui", "dep:official"]
 gpui-pre = ["swr/gpui-pre", "dep:swr-gpui-pre", "dep:pre"]
 
 [dependencies]
-swr = { version = "0.1.2", default-features = false }
-swr-core = "0.1.0"
-swr-gpui = { version = "0.1.2", optional = true }
-swr-gpui-pre = { version = "0.1.0", optional = true }
+swr = { version = "0.1.3", default-features = false }
+swr-core = "0.1.1"
+swr-gpui = { version = "0.1.3", optional = true }
+swr-gpui-pre = { version = "0.1.1", optional = true }
 official = { package = "gpui", version = "=0.2.2", default-features = false, optional = true }
 pre = { package = "gpui-pre", version = "=0.3.4", default-features = false, optional = true }
 
@@ -83,7 +83,7 @@ pub fn $backend(cx: &mut $backend::App) -> swr_core::SwrClient {
     let _: $adapter::GpuiRuntime = cx.background_executor().clone().into();
     let client = swr::$module::client(cx);
     let handle = client.subscribe_eq("consumer", |_| async { Ok::<u32, String>(7) }, Default::default());
-    let query: $adapter::Query<u32, String> = swr::$module::Query::new(&client, handle, cx);
+    let query: $adapter::Query<u32, String> = swr::$module::Query::from_handle(handle, cx);
     let _: &$backend::Entity<swr_core::QueryState<u32, String>> = query.state();
     let _: &swr_core::QueryState<u32, String> = query.read(cx);
     let _: &swr_core::QueryKey = query.key();

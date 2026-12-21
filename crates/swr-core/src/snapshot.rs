@@ -17,8 +17,10 @@ pub struct Snapshot {
     pub data: Option<ErasedValue>,
     /// Latest fetch error, if any. May coexist with `data`.
     pub error: Option<ErasedValue>,
-    /// Seq that produced `data`.
+    /// Seq of the last committed value, independent of the displayed overlay.
     pub data_seq: u64,
+    /// Whether the displayed data is an unconfirmed optimistic value.
+    pub is_optimistic: bool,
     /// Seq of the latest fetch `CommitErr`. Mutation errors never set this.
     pub error_seq: u64,
     /// Seq of the in-flight request, if any.
@@ -40,6 +42,7 @@ impl Snapshot {
             data: None,
             error: None,
             data_seq: 0,
+            is_optimistic: false,
             error_seq: 0,
             inflight: None,
             is_mutating: false,
@@ -65,6 +68,7 @@ impl fmt::Debug for Snapshot {
             .field("has_data", &self.data.is_some())
             .field("has_error", &self.error.is_some())
             .field("data_seq", &self.data_seq)
+            .field("is_optimistic", &self.is_optimistic)
             .field("error_seq", &self.error_seq)
             .field("inflight", &self.inflight)
             .field("is_mutating", &self.is_mutating)

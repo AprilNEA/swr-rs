@@ -105,7 +105,7 @@ async fn query_bridges_changes_into_entity_state(cx: &mut TestAppContext) {
             counting_fetcher(&calls),
             QueryOptions::default(),
         );
-        Query::new(&client, handle, cx)
+        Query::from_handle(handle, cx)
     });
     cx.run_until_parked();
     cx.update(|cx| {
@@ -126,6 +126,48 @@ async fn query_bridges_changes_into_entity_state(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn compatibility_constructor_uses_the_handles_client(cx: &mut TestAppContext) {
+    let original = cx.update(|cx| swr_gpui::client(cx));
+    let other = cx.update(|cx| swr_gpui::client(cx));
+    let original_calls = Arc::new(AtomicU32::new(0));
+    let other_calls = Arc::new(AtomicU32::new(0));
+
+    // Both clients have an active entry under the same key, so a refresh sent
+    // to the wrong client would actually run its fetcher.
+    let other_handle = other.subscribe::<_, u32, String, _>(
+        "k",
+        counting_fetcher(&other_calls),
+        QueryOptions::default(),
+    );
+    let query = cx.update(|cx| {
+        let handle = original.subscribe::<_, u32, String, _>(
+            "k",
+            counting_fetcher(&original_calls),
+            QueryOptions::default(),
+        );
+        Query::new(&other, handle, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(original_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(other_calls.load(Ordering::SeqCst), 1);
+    cx.update(|cx| assert_eq!(query.read(cx).data.as_deref(), Some(&1)));
+
+    other.set::<_, u32, String>("k", 99);
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(query.read(cx).data.as_deref(), Some(&1)));
+    original.set::<_, u32, String>("k", 42);
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(query.read(cx).data.as_deref(), Some(&42)));
+
+    query.revalidate();
+    cx.run_until_parked();
+    assert_eq!(original_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(other_calls.load(Ordering::SeqCst), 1);
+    cx.update(|cx| assert_eq!(query.read(cx).data.as_deref(), Some(&2)));
+    assert_eq!(other_handle.snapshot().data.as_deref(), Some(&99));
+}
+
+#[gpui::test]
 async fn dropping_the_query_unsubscribes(cx: &mut TestAppContext) {
     let client = short_gc_client(cx);
     let calls = Arc::new(AtomicU32::new(0));
@@ -141,7 +183,7 @@ async fn dropping_the_query_unsubscribes(cx: &mut TestAppContext) {
                 ..QueryOptions::default()
             },
         );
-        Query::new(&client, handle, cx)
+        Query::from_handle(handle, cx)
     });
     cx.run_until_parked();
     cx.update(|cx| assert_eq!(query.read(cx).data.as_deref(), Some(&1)));

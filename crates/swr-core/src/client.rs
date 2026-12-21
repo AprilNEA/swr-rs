@@ -1,7 +1,6 @@
 //! [`SwrClient`]: the public headless client and the async shell
 //! that executes the state machine's effects.
 
-use std::future::Future;
 use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
@@ -12,11 +11,16 @@ use crate::error::FetchError;
 use crate::fetcher::{self, Fetcher};
 use crate::handle::QueryHandle;
 use crate::key::{IntoKeyPrefix, IntoQueryKey, QueryKey};
-use crate::machine::{Effect, Event, HandleOutput, Inner, MutationToken, Outcome, ReadOutcome};
+use crate::machine::{Effect, Event, HandleOutput, Inner, Invalidation, Outcome, ReadOutcome};
 use crate::marker::{MaybeSend, MaybeSync};
-use crate::options::{MutateFlags, MutateOptions, QueryOptions, ReadPolicy, SwrEvent};
+use crate::options::{QueryOptions, ReadPolicy, SwrEvent};
 use crate::runtime::Runtime;
-use crate::snapshot::Snapshot;
+use crate::snapshot::{QueryState, Snapshot};
+
+mod mutation;
+mod resource;
+
+pub use resource::{Binding, RemoteResource, Resource};
 
 /// Shared core: the single `Inner` lock, the runtime, and the global
 /// default options.
@@ -215,7 +219,13 @@ impl SwrClient {
         E: MaybeSend + MaybeSync + 'static,
         F: Fetcher<K, T, E>,
     {
-        self.fetch_inner(key, fetcher, policy, None).await
+        self.fetch_inner(
+            QueryKey::dynamic(key.clone()),
+            fetcher::erase(key, fetcher),
+            policy,
+            None,
+        )
+        .await
     }
 
     /// [`SwrClient::fetch`] with structural sharing: commits whose
@@ -235,25 +245,26 @@ impl SwrClient {
         E: MaybeSend + MaybeSync + 'static,
         F: Fetcher<K, T, E>,
     {
-        self.fetch_inner(key, fetcher, policy, Some(erased_eq::<T>()))
-            .await
+        self.fetch_inner(
+            QueryKey::dynamic(key.clone()),
+            fetcher::erase(key, fetcher),
+            policy,
+            Some(erased_eq::<T>()),
+        )
+        .await
     }
 
-    async fn fetch_inner<K, T, E, F>(
+    async fn fetch_inner<T, E>(
         &self,
-        key: K,
-        fetcher: F,
+        query_key: QueryKey,
+        erased: ErasedFetcher,
         policy: ReadPolicy,
         compare: Option<ErasedCompare>,
     ) -> Result<Arc<T>, FetchError<E>>
     where
-        K: IntoQueryKey<T, E> + Clone + MaybeSend + MaybeSync + 'static,
         T: MaybeSend + MaybeSync + 'static,
         E: MaybeSend + MaybeSync + 'static,
-        F: Fetcher<K, T, E>,
     {
-        let query_key = key.clone().into_query_key();
-        let erased = fetcher::erase(key, fetcher);
         loop {
             let outcome = Shared::dispatch(
                 &self.shared,
@@ -299,7 +310,7 @@ impl SwrClient {
         loop {
             let poke = {
                 let snapshot = rx.borrow_and_update();
-                if snapshot.data_seq >= target {
+                if !snapshot.is_optimistic && snapshot.data_seq >= target {
                     // `>=`, not `==`: a newer local write satisfies the wait
                     // just as well.
                     let value = snapshot
@@ -334,6 +345,27 @@ impl SwrClient {
         }
     }
 
+    /// Inspect the current entry without creating it, registering a loader,
+    /// starting I/O or extending its GC deadline. `None` means no entry;
+    /// a pending first load has a state but no data yet.
+    pub fn peek<K, T, E>(&self, key: K) -> Option<QueryState<T, E>>
+    where
+        K: IntoQueryKey<T, E>,
+        T: MaybeSend + MaybeSync + 'static,
+        E: MaybeSend + MaybeSync + 'static,
+    {
+        self.peek_inner(&QueryKey::dynamic(key))
+    }
+
+    fn peek_inner<T, E>(&self, key: &QueryKey) -> Option<QueryState<T, E>>
+    where
+        T: MaybeSend + MaybeSync + 'static,
+        E: MaybeSend + MaybeSync + 'static,
+    {
+        let snapshot = self.shared.inner.lock().peek(key);
+        snapshot.map(QueryState::from_snapshot)
+    }
+
     /// Long-lived subscription; returns the RAII [`QueryHandle`].
     pub fn subscribe<K, T, E, F>(&self, key: K, fetcher: F, opts: QueryOptions) -> QueryHandle<T, E>
     where
@@ -342,7 +374,7 @@ impl SwrClient {
         E: MaybeSend + MaybeSync + 'static,
         F: Fetcher<K, T, E>,
     {
-        let query_key = key.clone().into_query_key();
+        let query_key = QueryKey::dynamic(key.clone());
         let erased = fetcher::erase(key, fetcher);
         self.subscribe_inner(query_key, Some(erased), opts, None)
     }
@@ -363,7 +395,7 @@ impl SwrClient {
         T: MaybeSend + MaybeSync + 'static,
         E: MaybeSend + MaybeSync + 'static,
     {
-        self.subscribe_inner(key.into_query_key(), None, opts, None)
+        self.subscribe_inner(QueryKey::dynamic(key), None, opts, None)
     }
 
     /// [`SwrClient::subscribe`] with structural sharing: commits whose
@@ -383,7 +415,7 @@ impl SwrClient {
         E: MaybeSend + MaybeSync + 'static,
         F: Fetcher<K, T, E>,
     {
-        let query_key = key.clone().into_query_key();
+        let query_key = QueryKey::dynamic(key.clone());
         let erased = fetcher::erase(key, fetcher);
         self.subscribe_inner(query_key, Some(erased), opts, Some(erased_eq::<T>()))
     }
@@ -423,86 +455,19 @@ impl SwrClient {
         T: MaybeSend + MaybeSync + 'static,
         E: 'static,
     {
-        Shared::dispatch(
-            &self.shared,
-            Event::MutateSet {
-                key: key.into_query_key(),
-                value: Arc::new(value),
-            },
-        );
+        self.set_inner(QueryKey::dynamic(key), Arc::new(value));
     }
 
-    /// Async mutation; optimistic updates go through here.
-    ///
-    /// While the mutation runs, fetch commits for the key are discarded.
-    /// If this future is dropped before `fut` completes, the mutation is
-    /// aborted: the optimistic write rolls back (unless overwritten meanwhile) and the entry
-    /// revalidates per `opts.revalidate`.
-    pub async fn mutate<K, T, E, Fut>(
-        &self,
-        key: K,
-        opts: MutateOptions<T>,
-        fut: Fut,
-    ) -> Result<Option<Arc<T>>, Arc<E>>
-    where
-        K: IntoQueryKey<T, E>,
-        T: MaybeSend + MaybeSync + 'static,
-        E: MaybeSend + MaybeSync + 'static,
-        Fut: Future<Output = Result<Option<T>, E>>,
-    {
-        let query_key = key.into_query_key();
-        let flags = MutateFlags::from(&opts);
-        let optimistic = opts.optimistic.map(|v| Arc::new(v) as ErasedValue);
-        let outcome = Shared::dispatch(
-            &self.shared,
-            Event::MutateBegin {
-                key: query_key,
-                optimistic,
-            },
-        );
-        let Outcome::Mutation(token) = outcome else {
-            unreachable!("MutateBegin events yield Mutation outcomes");
-        };
-        let mut guard = MutationGuard {
-            shared: Arc::downgrade(&self.shared),
-            token: Some(token),
-            flags,
-        };
-
-        let result = fut.await;
-
-        let token = guard.token.take().expect("guard token taken exactly once");
-        drop(guard);
-        let (event_result, ret) = match result {
-            Ok(Some(value)) => {
-                let value = Arc::new(value);
-                (Ok(Some(Arc::clone(&value) as ErasedValue)), Ok(Some(value)))
-            }
-            Ok(None) => (Ok(None), Ok(None)),
-            Err(error) => {
-                let error = Arc::new(error);
-                (Err(Arc::clone(&error) as ErasedValue), Err(error))
-            }
-        };
-        Shared::dispatch(
-            &self.shared,
-            Event::MutateCommit {
-                token,
-                result: event_result,
-                flags,
-            },
-        );
-        ret
+    fn set_inner(&self, key: QueryKey, value: ErasedValue) {
+        Shared::dispatch(&self.shared, Event::MutateSet { key, value });
     }
 
-    /// Mark every entry under `prefix` stale. Active entries
+    /// Mark every entry under `prefix` stale across types and resource families. Active entries
     /// refetch immediately; idle ones refetch on their next read.
     pub fn invalidate(&self, prefix: impl IntoKeyPrefix) {
         Shared::dispatch(
             &self.shared,
-            Event::Invalidate {
-                prefix: prefix.into_prefix(),
-            },
+            Event::Invalidate(Invalidation::Prefix(prefix.into_prefix())),
         );
     }
 
@@ -514,7 +479,7 @@ impl SwrClient {
         T: 'static,
         E: 'static,
     {
-        self.revalidate_key(key.into_query_key());
+        self.revalidate_key(QueryKey::dynamic(key));
     }
 
     /// [`revalidate`](SwrClient::revalidate) for an already-built
@@ -540,31 +505,6 @@ impl SwrClient {
     #[cfg(test)]
     pub(crate) fn force_remove(&self, key: &QueryKey) {
         self.shared.force_remove(key);
-    }
-}
-
-/// Cancel-safety guard for [`SwrClient::mutate`]: if the mutate future is
-/// dropped after `MutateBegin`, aborting releases `mutation_active` instead of
-/// wedging the entry forever.
-struct MutationGuard {
-    shared: Weak<Shared>,
-    token: Option<MutationToken>,
-    flags: MutateFlags,
-}
-
-impl Drop for MutationGuard {
-    fn drop(&mut self) {
-        if let Some(token) = self.token.take() {
-            if let Some(shared) = self.shared.upgrade() {
-                Shared::dispatch(
-                    &shared,
-                    Event::MutateAbort {
-                        token,
-                        flags: self.flags,
-                    },
-                );
-            }
-        }
     }
 }
 

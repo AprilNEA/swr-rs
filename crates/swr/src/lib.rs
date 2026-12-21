@@ -56,10 +56,11 @@
 use std::sync::Arc;
 
 pub use swr_core::{
-    BoxedFuture, Closed, ErasedValue, FetchError, Fetcher, Instant, IntoKeyPrefix, IntoQueryKey,
-    IntoSegment, IntoSegments, MaybeSend, MaybeSync, MutateOptions, QueryHandle, QueryKey,
-    QueryOptions, QueryState, ReadPolicy, Retry, RetryPolicy, Runtime, RuntimeFuture, Segment,
-    Snapshot, SwrClient, SwrClientBuilder, SwrEvent, WeakSwrClient,
+    Binding, BoxedFuture, CacheWrite, Closed, ErasedValue, FetchError, Fetcher, Instant,
+    IntoKeyPrefix, IntoQueryKey, IntoSegment, IntoSegments, MaybeSend, MaybeSync, MutateOptions,
+    Observer, QueryHandle, QueryKey, QueryOptions, QueryState, ReadPolicy, RemoteResource,
+    Resource, Retry, RetryPolicy, Revalidator, Runtime, RuntimeFuture, Segment, Snapshot,
+    SwrClient, SwrClientBuilder, SwrEvent, WeakSwrClient,
 };
 
 #[cfg(all(feature = "tokio", not(target_arch = "wasm32")))]
