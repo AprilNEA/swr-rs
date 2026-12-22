@@ -20,7 +20,7 @@ prerequisites and macOS shader options.
 
 ```toml
 [dependencies]
-swr = { version = "0.1.6", default-features = false, features = ["gpui"] }
+swr = { version = "0.1.7", default-features = false, features = ["gpui"] }
 gpui = "=0.2.2"
 ```
 
@@ -43,7 +43,7 @@ crates don't pin `libc`.
 
 ```toml
 [dependencies]
-swr = { version = "0.1.6", default-features = false, features = ["gpui-pre"] }
+swr = { version = "0.1.7", default-features = false, features = ["gpui-pre"] }
 gpui = { package = "gpui-pre", version = "=0.3.4", default-features = false }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.4", features = ["font-kit", "wayland", "x11"] }
 ```

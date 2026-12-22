@@ -15,7 +15,7 @@ Web support starts with `swr` 0.1.5 and `swr-nsh` 0.1.1. The adapter in
 ```toml
 [dependencies]
 nsh-core = "0.10.1"
-swr = { version = "0.1.6", default-features = false, features = ["web", "nsh"] }
+swr = { version = "0.1.7", default-features = false, features = ["web", "nsh"] }
 ```
 
 ## Follow the selected account
