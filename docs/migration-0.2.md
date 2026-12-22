@@ -20,6 +20,9 @@ SWR packages. Keep your existing Tokio dependency. See the
 
 ## Migrate GPUI applications
 
+- If you enable `gpui`, upgrade to **Rust 1.100 or later**. The macros in
+  official GPUI 0.3.0 use `str::trim_prefix`. `gpui-pre` alone still supports
+  Rust 1.98.
 - The official adapter now requires `gpui` **^0.3.0**, not ^0.2.2. Update the
   application's GPUI dependency and use `gpui_platform` 0.3.0 for startup.
   GPUI 0.2 and 0.3 types cannot be mixed.

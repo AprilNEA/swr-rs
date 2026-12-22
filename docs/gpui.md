@@ -11,8 +11,9 @@ application owns platform startup; `swr-core` owns the cache.
 
 ## Install one adapter
 
-Both adapters require Rust 1.98 or later and target native platforms. To try
-a local checkout, replace `version` in the `swr` dependency with a `path`
+Both adapters target native platforms. Use Rust 1.100 or later for `gpui`
+and Rust 1.98 or later for `gpui-pre` alone. To try a local checkout,
+replace `version` in the `swr` dependency with a `path`
 to `crates/swr`, leaving the feature flags unchanged. See
 [development and testing](development.md) for Linux prerequisites and macOS
 shader options, and the [migration guide](migration-0.2.md) for 0.1.7 upgrades.

@@ -16,17 +16,16 @@
 //! A GPUI app that brings no tokio disables the defaults:
 //!
 //! ```toml
-//! swr = { version = "0.1", default-features = false, features = ["gpui"] }
+//! swr = { version = "0.2.0", default-features = false, features = ["gpui"] }
 //! ```
 //!
 //! and builds its client with `swr::gpui::client(cx)`. To supply your own
 //! [`Runtime`], depend on `swr-core` directly instead.
 //!
-//! For `gpui-pre 0.3.4`, select `gpui-pre` and use
-//! `swr::gpui_pre::client(cx)`. Neither feature changes the other's meaning.
-//! Both adapters require Rust 1.98 and expose the same API shape, but their
-//! GPUI entities and contexts are distinct types. See the README for platform
-//! and dependency constraints when enabling both features in one application.
+//! Official GPUI 0.3 requires Rust 1.100 or later. For `gpui-pre 0.3.4`
+//! (Rust 1.98 or later), select `gpui-pre` and use `swr::gpui_pre::client(cx)`.
+//! The adapters expose the same API shape, but their GPUI entities and contexts
+//! are distinct types. Neither feature changes the other's meaning.
 //!
 //! ```
 //! # #[tokio::main(flavor = "current_thread")]

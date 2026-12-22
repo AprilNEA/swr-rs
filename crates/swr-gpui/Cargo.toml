@@ -3,7 +3,8 @@ name = "swr-gpui"
 description = "GPUI adapter for swr: a Runtime on GPUI's executors and a Query bridge from watch changes to entity notifications"
 version.workspace = true
 edition.workspace = true
-rust-version = "1.98"
+# gpui-macros 0.3.0 uses str::trim_prefix.
+rust-version = "1.100"
 license.workspace = true
 repository.workspace = true
 readme.workspace = true

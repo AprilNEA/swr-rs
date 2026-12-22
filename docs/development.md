@@ -84,7 +84,9 @@ suites.
 
 ## GPUI and the full workspace
 
-The [GPUI adapters](gpui.md) require Rust 1.98 (CI uses 1.98.1). On Debian or
+The [official GPUI adapter](gpui.md) requires Rust 1.100 because `gpui-macros`
+0.3.0 uses `str::trim_prefix`. The independent `swr-gpui-pre` adapter still
+supports Rust 1.98. CI builds both with Rust 1.100.1. On Debian or
 Ubuntu, install `gcc g++ clang libfontconfig-dev libwayland-dev libxkbcommon-x11-dev
 libx11-xcb-dev libssl-dev libzstd-dev pkg-config`. Tests use a virtual clock
 and need no display server. The examples require a graphical session.
