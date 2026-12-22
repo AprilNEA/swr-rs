@@ -132,7 +132,12 @@ fn Accounts() -> impl IntoElement {
             c.set::<_, u32, ()>("alpha", 99);
         }))
         .child(action("refresh", move || {
-            current.revalidate();
+            let expected = if selected.get_untracked().is_some() {
+                RevalidateOutcome::Started
+            } else {
+                RevalidateOutcome::NoEntry
+            };
+            assert_eq!(current.revalidate(), expected);
         }))
 }
 
@@ -244,4 +249,30 @@ fn typed_observer_sees_writes_from_an_existing_client_without_clone_bounds() -> 
     app.wait_for("first")?;
     app.press("id:edit")?;
     app.wait_for("edited")
+}
+
+#[component]
+fn ReadOnly() -> impl IntoElement {
+    let cache = client();
+    let query = cache.query(|c| Some(c.observe::<_, u32, ()>("read-only", Default::default())));
+    view()
+        .child(text(move || {
+            if query.state().get().is_some() {
+                "ready"
+            } else {
+                "idle"
+            }
+        }))
+        .child(action("refresh", move || {
+            assert_eq!(query.revalidate(), RevalidateOutcome::NoFetcher);
+        }))
+}
+
+#[test]
+fn active_observer_without_loader_reports_no_fetcher() -> Result<(), String> {
+    let mut app = Headless::start(EngineConfig::new(Root::of::<ReadOnly>())).unwrap();
+    app.wait_for("ready")?;
+    app.press("id:refresh")?;
+    assert!(app.shows("ready"));
+    Ok(())
 }

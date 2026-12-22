@@ -8,11 +8,15 @@ result arrives. Concurrent reads of the same key share one request.
 
 ## Quick start
 
-Add these dependencies to `Cargo.toml` for a native Tokio app:
+Upgrading from 0.1.x? See the [0.2 migration guide](https://github.com/AprilNEA/swr-rs/blob/master/docs/migration-0.2.md).
+
+For a native Tokio app, add these dependencies to `Cargo.toml`. To test a
+local checkout instead, replace the `swr` line with
+`swr = { path = "../swr-rs/crates/swr" }` and adjust the path to your checkout.
 
 ```toml
 [dependencies]
-swr = "0.1.7"
+swr = "0.2.0"
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 

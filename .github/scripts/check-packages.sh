@@ -5,12 +5,14 @@ set -euo pipefail
 
 metadata=$(cargo metadata --no-deps --format-version 1)
 target=$(jq -r .target_directory <<< "$metadata")
+version=$(jq -er '[.packages[].version] | unique | if length == 1 then .[0] else error("workspace versions differ") end' <<< "$metadata")
 scratch=$(mktemp -d)
+scratch=$(cd "$scratch" && pwd -P)
 trap 'rm -rf "$scratch"' EXIT
 
-cargo package --allow-dirty --no-verify -p swr-core -p swr-gpui -p swr-gpui-pre -p swr-nsh -p swr
+cargo package --workspace --locked --allow-dirty --no-verify
 mkdir -p "$scratch/consumer/src"
-cat > "$scratch/consumer/Cargo.toml" <<'TOML'
+cat > "$scratch/consumer/Cargo.toml" <<TOML
 [package]
 name = "swr-package-consumer"
 version = "0.0.0"
@@ -18,24 +20,25 @@ edition = "2024"
 publish = false
 
 [features]
+runtime = ["swr/default"]
+http = ["swr/reqwest", "swr/ureq"]
 gpui = ["swr/gpui", "dep:swr-gpui", "dep:official"]
 gpui-pre = ["swr/gpui-pre", "dep:swr-gpui-pre", "dep:pre"]
 nsh = ["swr/nsh", "dep:swr-nsh"]
 
 [dependencies]
-swr = { version = "0.1.7", default-features = false }
-swr-core = "0.1.4"
-swr-gpui = { version = "0.1.4", optional = true }
-swr-gpui-pre = { version = "0.1.2", optional = true }
-swr-nsh = { version = "0.1.2", optional = true }
-official = { package = "gpui", version = "=0.2.2", default-features = false, optional = true }
+swr = { version = "=$version", default-features = false }
+swr-core = "=$version"
+swr-gpui = { version = "=$version", optional = true }
+swr-gpui-pre = { version = "=$version", optional = true }
+swr-nsh = { version = "=$version", optional = true }
+official = { package = "gpui", version = "=0.3.0", default-features = false, optional = true }
 pre = { package = "gpui-pre", version = "=0.3.4", default-features = false, optional = true }
 
 [patch.crates-io]
 TOML
 
-for name in swr-core swr-gpui swr-gpui-pre swr-nsh swr; do
-    version=$(jq -r --arg name "$name" '.packages[] | select(.name == $name) | .version' <<< "$metadata")
+while read -r name; do
     archive="$target/package/$name-$version.crate"
     tar -xzf "$archive" -C "$scratch"
     package="$scratch/$name-$version"
@@ -49,11 +52,17 @@ for name in swr-core swr-gpui swr-gpui-pre swr-nsh swr; do
     fi
     printf '%s = { path = "%s" }\n' "$name" "$package" >> "$scratch/consumer/Cargo.toml"
     echo "Verified package contents: $name $version"
-done
+done < <(jq -r '.packages[].name' <<< "$metadata")
 
 cat > "$scratch/consumer/src/lib.rs" <<'RUST'
 pub fn shared_client(client: swr::SwrClient) -> swr_core::SwrClient {
     client
+}
+
+pub fn refresh(handle: &swr::QueryHandle<u32, String>) -> swr_core::RevalidateOutcome {
+    let state: swr_core::QueryState<_, _> = handle.snapshot();
+    let _: (bool, bool) = (state.is_optimistic, state.is_mutating);
+    handle.revalidate()
 }
 
 #[cfg(feature = "nsh")]
@@ -107,6 +116,14 @@ done
 
 manifest="$scratch/consumer/Cargo.toml"
 export CARGO_TARGET_DIR="$target"
+# A registry version with the same number must not mask an unused path patch.
+require_package() {
+    if ! grep -Fq "$1 v$version ($scratch/$1-$version)" <<< "$2"; then
+        echo "Expected local archive for $1 $version" >&2
+        exit 1
+    fi
+}
+
 reject_dependency() {
     if grep -Eq "$1" <<< "$2"; then
         echo "Unexpected dependency matching $1" >&2
@@ -114,19 +131,21 @@ reject_dependency() {
     fi
 }
 
-# Run the two official GPUI cases last so only they use the Linux workaround.
-for features in '' nsh gpui-pre gpui gpui,gpui-pre; do
-    if [[ "$features" == gpui && "$(uname -s)" == Linux ]]; then
-        # GPUI 0.2.2 pulls in xattr 0.2.3, which uses libc::ENOATTR on Linux.
-        # Match the application workaround in docs/gpui.md, not a library pin.
-        cat >> "$manifest" <<'TOML'
-
-[target.'cfg(target_os = "linux")'.dependencies]
-libc = "=0.2.189"
-TOML
-    fi
+# Resolve without a consumer-side libc constraint, including on Linux.
+for features in '' runtime runtime,http nsh gpui-pre gpui gpui,gpui-pre; do
     tree=$(cargo tree --manifest-path "$manifest" --features "$features" --edges normal,build --prefix none)
+    require_package swr "$tree"
+    require_package swr-core "$tree"
+    reject_dependency '^(zed-async-tar |xattr v0\.2\.)' "$tree"
+    if [[ "$features" == runtime* ]]; then
+        require_package swr-runtime-tokio "$tree"
+    fi
+    if [[ "$features" == *http* ]]; then
+        require_package swr-reqwest "$tree"
+        require_package swr-ureq "$tree"
+    fi
     if [[ "$features" == nsh ]]; then
+        require_package swr-nsh "$tree"
         grep -q '^nsh-core v' <<< "$tree"
         reject_dependency '^nsh-(engine|testing) v' "$tree"
     else
@@ -139,16 +158,24 @@ TOML
         reject_dependency '^gpui v' "$tree"
     fi
     if [[ "$features" == gpui || "$features" == gpui,gpui-pre ]]; then
-        grep -q '^gpui v0.2.2' <<< "$tree"
+        require_package swr-gpui "$tree"
+        grep -q '^gpui v0\.3\.0' <<< "$tree"
     fi
     if [[ "$features" == *gpui-pre* ]]; then
-        grep -q '^gpui-pre v0.3.4' <<< "$tree"
+        require_package swr-gpui-pre "$tree"
+        grep -q '^gpui-pre v0\.3\.4' <<< "$tree"
     fi
-    reject_dependency '^gpui-pre-platform v' "$tree"
+    reject_dependency '^(gpui-pre-platform|gpui_platform) v' "$tree"
     cargo run --manifest-path "$manifest" --features "$features"
     echo "Verified extracted consumer and dependency closure: ${features:-no-GUI}"
 done
 
+web_tree=$(cargo tree --manifest-path "$manifest" --features runtime,nsh --target wasm32-unknown-unknown --edges normal,build --prefix none)
+require_package swr-runtime-web "$web_tree"
+reject_dependency '^(swr-runtime-tokio|gpui|gpui-pre) v' "$web_tree"
+echo 'Verified packaged Web runtime and NSH dependencies'
+
+# An ambiguous package name also fails this check if two core versions resolve.
 core_tree=$(cargo tree --manifest-path "$manifest" -p swr-core --edges normal,build --prefix none)
 reject_dependency '^(gpui|nsh)(-[^ ]+)? v' "$core_tree"
 echo 'Verified swr-core closure: no GPUI or NSH'

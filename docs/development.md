@@ -102,13 +102,25 @@ On macOS without Xcode's optional Metal Toolchain, run the adapter tests
 separately with runtime shader compilation:
 
 ```sh
-cargo test --locked -p swr-gpui --test gpui --features gpui/runtime_shaders
+cargo test --locked -p swr-gpui --test gpui --features gpui_platform/runtime_shaders
 cargo test --locked -p swr-gpui-pre --test gpui --features gpui_platform/runtime_shaders
 ```
+
+Both examples use `gpui_platform::application()` for startup. The official
+adapter uses GPUI and `gpui_platform` 0.3.0; the pre-release adapter keeps
+`gpui-pre` and `gpui-pre-platform` 0.3.4. Platform crates are dev dependencies
+of the adapters, not runtime dependencies of their libraries. Applications
+select their own platform features. No Linux `libc` pin is needed for the
+official GPUI 0.3 dependency chain.
 
 ## Packaging
 
 Run `bash .github/scripts/check-packages.sh` with `jq` and the native platform
-toolchain installed. It checks the package archives and builds an isolated
-consumer without UI adapters, with each adapter separately, and with both
-GPUI adapters together.
+toolchain installed. It checks all nine 0.2.0 package archives and builds and
+runs an isolated consumer in seven feature combinations: no features,
+`runtime`, `runtime,http`, `nsh`, `gpui-pre`, `gpui`, and `gpui,gpui-pre`.
+The consumer's `runtime` and `http` features exercise the Tokio/Web runtime
+and HTTP packages; they are fixture features, not `swr` feature names.
+The script patches the extracted archives into the consumer to verify their
+normalized manifests and shared types before publication. It does not publish
+any packages.

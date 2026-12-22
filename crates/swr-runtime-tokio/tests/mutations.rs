@@ -1,14 +1,16 @@
 //! Public mutation ordering regressions. Explicit polls control the interleaving;
 //! none of these races depends on wall-clock timing.
 
-use std::future::{Future, ready};
+use std::future::{Future, Ready, ready};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use swr_core::{
-    MutateOptions, QueryHandle, QueryOptions, ReadPolicy, RevalidateOutcome, SwrClient,
+    CancellationPolicy, MutateOptions, QueryHandle, QueryOptions, ReadPolicy, RevalidateOutcome,
+    SwrClient,
 };
 use swr_runtime_tokio::TokioRuntime;
 use tokio::sync::oneshot;
@@ -48,6 +50,13 @@ fn begin(client: &SwrClient, opts: MutateOptions<u32>) -> impl FnOnce(Reply) + '
             panic!("a released mutation must finish");
         };
         assert_eq!(result.map(|v| v.map(|n| *n)).map_err(|e| *e), reply);
+    }
+}
+
+fn counting_fetcher(calls: Arc<AtomicUsize>) -> impl Fn(&'static str) -> Ready<Result<u32, Error>> {
+    move |_| {
+        calls.fetch_add(1, SeqCst);
+        ready(Ok(9))
     }
 }
 
@@ -196,36 +205,70 @@ async fn already_waiting_read_skips_an_overlay_even_after_a_missed_commit() {
 
 #[tokio::test(start_paused = true)]
 async fn manual_refresh_survives_supersession_and_waits_for_the_last_writer() {
-    for local_set in [false, true] {
-        let (c, _) = initialized();
-        let mut h = c.subscribe("k", |_| ready(Ok::<u32, Error>(9)), Default::default());
-        let older = begin(&c, options(None));
-        assert_eq!(h.revalidate(), RevalidateOutcome::Deferred);
-        assert_eq!(
-            c.revalidate::<_, u32, Error>("k"),
-            RevalidateOutcome::Deferred
-        );
-        let newer = begin(&c, options(Some(7)));
-        newer(Ok(Some(8)));
-        if local_set {
-            c.set::<_, u32, Error>("k", 42);
+    for older_first in [false, true] {
+        for local_set in [false, true] {
+            let (c, _) = initialized();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut h = c.subscribe(
+                "k",
+                counting_fetcher(calls.clone()),
+                QueryOptions::immutable(),
+            );
+            let older = begin(&c, options(None));
+            assert_eq!(h.revalidate(), RevalidateOutcome::Deferred);
+            assert_eq!(
+                c.revalidate::<_, u32, Error>("k"),
+                RevalidateOutcome::Deferred
+            );
+            let newer = begin(&c, options(Some(7)));
+            assert_eq!(
+                c.revalidate_key(h.key().clone()),
+                RevalidateOutcome::Deferred
+            );
+            assert_eq!(h.revalidator().revalidate(), RevalidateOutcome::Deferred);
+            let check_pending = async || {
+                if local_set {
+                    c.set::<_, u32, Error>("k", 42);
+                }
+                let state = h.snapshot();
+                assert!(state.is_mutating && !state.is_validating);
+                assert_eq!(state.is_optimistic, older_first && !local_set);
+                tokio::task::yield_now().await;
+                assert_eq!(
+                    calls.load(SeqCst),
+                    0,
+                    "refresh started before the last writer exited"
+                );
+            };
+            if older_first {
+                older(Err("superseded"));
+                check_pending().await;
+                newer(Ok(Some(8)));
+            } else {
+                newer(Ok(Some(8)));
+                check_pending().await;
+                older(Err("superseded"));
+            }
+            assert_cache(&h, if local_set { 42 } else { 8 });
+            assert!(!h.snapshot().is_mutating);
+            assert_eq!(
+                h.revalidator().revalidate(),
+                RevalidateOutcome::AlreadyInFlight
+            );
+            while h.snapshot().is_validating {
+                timeout(Duration::from_secs(1), h.changed())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            assert_cache(&h, 9);
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            assert_eq!(
+                calls.load(SeqCst),
+                1,
+                "deferred refreshes were not coalesced"
+            );
         }
-        let state = h.snapshot();
-        assert!(state.is_mutating && !state.is_optimistic && !state.is_validating);
-        older(Err("superseded"));
-        assert_cache(&h, if local_set { 42 } else { 8 });
-        assert!(!h.snapshot().is_mutating);
-        assert_eq!(
-            h.revalidator().revalidate(),
-            RevalidateOutcome::AlreadyInFlight
-        );
-        while h.snapshot().is_validating {
-            timeout(Duration::from_secs(1), h.changed())
-                .await
-                .unwrap()
-                .unwrap();
-        }
-        assert_cache(&h, 9);
     }
 }
 
@@ -282,4 +325,75 @@ async fn latest_revalidate_policy_survives_older_mutation_finishing_last() {
         .unwrap();
         assert_cache(&h, if revalidate { 9 } else { 2 });
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_subscription_during_a_canceled_write_recovers_only_while_observed() {
+    for keep in [false, true] {
+        let c = SwrClient::builder()
+            .cancellation_policy(CancellationPolicy::CancelWhenUnused)
+            .build(Arc::new(TokioRuntime::current()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let finish = begin(&c, options(None));
+        let h = c.subscribe(
+            "k",
+            counting_fetcher(calls.clone()),
+            QueryOptions::immutable(),
+        );
+        assert!(h.snapshot().is_mutating);
+        assert!(!h.snapshot().is_validating);
+        let remaining = keep.then_some(h);
+        drop(finish);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        if let Some(h) = remaining {
+            assert_cache(&h, 9);
+            assert!(!h.snapshot().is_mutating);
+            assert!(!h.snapshot().is_validating);
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(calls.load(SeqCst), usize::from(keep));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn coalesced_manual_and_stale_reads_keep_background_refresh_alive() {
+    let c = SwrClient::builder()
+        .cancellation_policy(CancellationPolicy::CancelWhenUnused)
+        .build(Arc::new(TokioRuntime::current()));
+    c.set::<_, u32, Error>("k", 5);
+    let (release, receive) = oneshot::channel();
+    let receive = Arc::new(std::sync::Mutex::new(Some(receive)));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fetcher = {
+        let calls = calls.clone();
+        move |_| {
+            calls.fetch_add(1, SeqCst);
+            let receive = receive.lock().unwrap().take().expect("duplicate refresh");
+            async move { Ok::<u32, Error>(receive.await.unwrap()) }
+        }
+    };
+    let h = c.subscribe("k", fetcher.clone(), QueryOptions::immutable());
+    let finish = begin(&c, options(None));
+    c.invalidate("k");
+    assert_eq!(h.revalidate(), RevalidateOutcome::Deferred);
+    assert_eq!(
+        *c.fetch("k", fetcher, ReadPolicy::StaleWhileRevalidate)
+            .await
+            .unwrap(),
+        5
+    );
+    drop(finish);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(calls.load(SeqCst), 1);
+    drop(h);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(c.peek::<_, u32, Error>("k").unwrap().is_validating);
+    release.send(9).expect("background refresh was canceled");
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let state = c.peek::<_, u32, Error>("k").unwrap();
+    assert_eq!(state.data.as_deref(), Some(&9));
+    assert!(!state.is_validating);
+    assert!(state.error.is_none());
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(calls.load(SeqCst), 1);
 }

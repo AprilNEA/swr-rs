@@ -273,7 +273,10 @@ async fn refresh_capability_is_weak_and_bound_to_the_originating_client() {
         assert!(user.peek().is_none());
         user.set("local".into());
         assert_eq!(user.revalidate(), RevalidateOutcome::NoFetcher);
-        let handle = user.subscribe(QueryOptions::default());
+        let handle = user.subscribe(QueryOptions {
+            gc_time: Duration::from_secs(10),
+            ..QueryOptions::default()
+        });
         let refresh = handle.revalidator();
         assert_eq!(refresh.key(), handle.key());
         refresh
@@ -286,6 +289,26 @@ async fn refresh_capability_is_weak_and_bound_to_the_originating_client() {
     );
     assert!(c.resource(User(1, 7)).peek().unwrap().is_validating);
     assert!(!other.resource(User(1, 7)).peek().unwrap().is_validating);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(
+        c.resource(User(1, 7))
+            .peek()
+            .unwrap()
+            .data
+            .as_deref()
+            .map(String::as_str),
+        Some("1/7")
+    );
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert!(
+        c.resource(User(1, 7)).peek().is_none(),
+        "refresh capability prevented GC"
+    );
+    assert_eq!(refresh.revalidate(), RevalidateOutcome::NoEntry);
+    assert!(
+        c.resource(User(1, 7)).peek().is_none(),
+        "refresh recreated a collected entry"
+    );
     drop(c);
     assert!(weak.upgrade().is_none());
     assert_eq!(refresh.revalidate(), RevalidateOutcome::ClientGone);

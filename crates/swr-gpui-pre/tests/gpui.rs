@@ -126,7 +126,7 @@ async fn query_bridges_changes_into_entity_state(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn compatibility_constructor_uses_the_handles_client(cx: &mut TestAppContext) {
+async fn same_key_in_another_cache_does_not_affect_the_query(cx: &mut TestAppContext) {
     let original = cx.update(|cx| swr_gpui_pre::client(cx));
     let other = cx.update(|cx| swr_gpui_pre::client(cx));
     let original_calls = Arc::new(AtomicU32::new(0));
@@ -145,7 +145,7 @@ async fn compatibility_constructor_uses_the_handles_client(cx: &mut TestAppConte
             counting_fetcher(&original_calls),
             QueryOptions::default(),
         );
-        Query::new(&other, handle, cx)
+        Query::from_handle(handle, cx)
     });
     cx.run_until_parked();
     assert_eq!(original_calls.load(Ordering::SeqCst), 1);
@@ -200,4 +200,31 @@ async fn dropping_the_query_unsubscribes(cx: &mut TestAppContext) {
         matches!(miss, Err(FetchError::Miss)),
         "watcher cancelled, handle dropped, entry GC'd"
     );
+}
+
+#[gpui::test]
+async fn query_reports_inflight_missing_fetcher_and_closed_client(cx: &mut TestAppContext) {
+    let client = cx.update(|cx| swr_gpui_pre::client(cx));
+    let pending = cx.update(|cx| {
+        Query::from_handle(
+            client.subscribe(
+                "pending",
+                |_: &'static str| std::future::pending::<Result<u32, String>>(),
+                QueryOptions::default(),
+            ),
+            cx,
+        )
+    });
+    assert_eq!(pending.revalidate(), RevalidateOutcome::AlreadyInFlight);
+
+    let observer = cx.update(|cx| {
+        Query::from_handle(
+            client.observe::<_, u32, String>("observer", Default::default()),
+            cx,
+        )
+    });
+    assert_eq!(observer.revalidate(), RevalidateOutcome::NoFetcher);
+    drop(client);
+    assert_eq!(pending.revalidate(), RevalidateOutcome::ClientGone);
+    assert_eq!(observer.revalidate(), RevalidateOutcome::ClientGone);
 }

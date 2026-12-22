@@ -1,7 +1,7 @@
 [package]
 name = "swr-core"
 description = "UI-agnostic stale-while-revalidate cache core: a sans-io state machine with a thin async shell"
-version = "0.1.4"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

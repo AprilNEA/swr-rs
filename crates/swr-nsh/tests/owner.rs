@@ -9,7 +9,7 @@ use std::rc::Rc;
 use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
-use swr_core::{CancellationPolicy, SwrClient};
+use swr_core::{CancellationPolicy, RevalidateOutcome, SwrClient};
 use swr_nsh::{client, client_with, owner_fetcher};
 use tokio::sync::{Notify, oneshot};
 
@@ -144,7 +144,7 @@ fn Expiring() -> impl IntoElement {
         ))
         .child(action("dispose", move || live.set(false)))
         .child(action("again", move || {
-            state.revalidate();
+            assert_eq!(state.revalidate(), RevalidateOutcome::Started);
         }))
         .child(text(move || {
             let failure = state.state().get().and_then(|s| s.error);

@@ -1,4 +1,5 @@
-//! Official GPUI adapter for swr (tested with crates.io gpui 0.2.2).
+//! Official GPUI adapter for swr (crates.io gpui 0.3.0).
+//! Applications choose their `gpui_platform` backend; see the `status` example.
 //!
 //! For the separate `gpui-pre` distribution, use `swr-gpui-pre` instead.
 //! GPUI types from different packages or sources are not interchangeable;
@@ -17,14 +18,14 @@
 //!   during render.
 //!
 //! ```ignore
-//! struct StatusView { query: Query<Status, ApiError> }
+//! struct StatusView { query: Query<Status, ApiError>, _client: SwrClient }
 //!
 //! impl StatusView {
-//!     fn new(client: &SwrClient, cx: &mut Context<Self>) -> Self {
+//!     fn new(client: SwrClient, cx: &mut Context<Self>) -> Self {
 //!         let handle = client.subscribe_eq(("status",), fetch_status, QueryOptions::default());
 //!         let query = Query::from_handle(handle, cx);
 //!         cx.observe(query.state(), |_, _, cx| cx.notify()).detach();
-//!         Self { query }
+//!         Self { query, _client: client }
 //!     }
 //! }
 //!
@@ -118,16 +119,9 @@ where
     T: MaybeSend + MaybeSync + 'static,
     E: MaybeSend + MaybeSync + 'static,
 {
-    /// Bind `handle` (from `subscribe`/`subscribe_eq`/`observe`) to GPUI.
-    ///
-    /// Compatibility entry point: `client` is ignored. Observation and refresh
-    /// always target the client that created `handle`, even if another client is
-    /// passed here. Prefer [`Self::from_handle`].
-    pub fn new(_client: &SwrClient, handle: QueryHandle<T, E>, cx: &mut App) -> Self {
-        Self::from_handle(handle, cx)
-    }
-
-    /// Bind `handle` to GPUI, deriving observation and refresh from its client.
+    /// Bind a subscription or observer to GPUI. The handle determines which
+    /// cache receives refresh requests. Keep a clone of the originating
+    /// [`SwrClient`] alive in the view or application; this query does not own it.
     pub fn from_handle(handle: QueryHandle<T, E>, cx: &mut App) -> Self {
         let revalidator = handle.revalidator();
         let state = cx.new(|_| handle.snapshot());

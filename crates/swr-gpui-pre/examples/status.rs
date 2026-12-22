@@ -17,10 +17,12 @@ use swr_gpui_pre::Query;
 
 struct StatusView {
     query: Query<String, String>,
+    // A handle holds a weak client; keep the cache alive for this window.
+    _client: SwrClient,
 }
 
 impl StatusView {
-    fn new(client: &SwrClient, cx: &mut Context<Self>) -> Self {
+    fn new(client: SwrClient, cx: &mut Context<Self>) -> Self {
         // A fake upstream: each poll returns a new revision. `subscribe_eq`
         // would keep the Arc stable when content does not change.
         let polls = Arc::new(AtomicU32::new(0));
@@ -40,7 +42,10 @@ impl StatusView {
         );
         let query = Query::from_handle(handle, cx);
         cx.observe(query.state(), |_, _, cx| cx.notify()).detach();
-        Self { query }
+        Self {
+            query,
+            _client: client,
+        }
     }
 }
 
@@ -79,7 +84,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| cx.new(|cx| StatusView::new(&client, cx)),
+            move |_, cx| cx.new(|cx| StatusView::new(client, cx)),
         )
         .unwrap();
     });
