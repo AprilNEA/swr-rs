@@ -1,0 +1,13 @@
+[package]
+name = "swr-legacy"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "swr-legacy"
+path = "../src/main.rs"
+
+[dependencies]
+swr-core = "=0.2.1"
+tokio.workspace = true

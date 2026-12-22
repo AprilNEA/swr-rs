@@ -1,0 +1,13 @@
+[package]
+name = "swr-baseline"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "swr-baseline"
+path = "../src/main.rs"
+
+[dependencies]
+swr-core = "=0.3.0"
+tokio.workspace = true

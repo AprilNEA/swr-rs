@@ -1,0 +1,13 @@
+[package]
+name = "swr-msrv"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+# Resolve as a new application, independently of the GUI dependency graph.
+[workspace]
+resolver = "3"
+
+[dependencies]
+swr = { path = "../../crates/swr", features = ["reqwest", "ureq"] }

@@ -53,6 +53,32 @@ jobs:
           cargo clippy -p swr-runtime-web --target wasm32-unknown-unknown --all-targets -- -D warnings
           cargo clippy --locked -p swr-nsh -p swr --no-default-features --features swr/nsh --target wasm32-unknown-unknown -- -D warnings
 
+  performance:
+    name: Public API performance checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tests/perf
+      - name: Verify all consumers and compare with the released baseline
+        working-directory: tests/perf
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --release --locked --all-targets -- -D warnings
+          cargo test --workspace --release --locked
+          python3 -m unittest
+          python3 compare.py --pairs 6
+      - uses: actions/upload-artifact@v4
+        with:
+          name: swr-performance-${{ github.sha }}
+          path: tests/perf/target/results/
+          if-no-files-found: error
+
   core-msrv:
     name: Core / no-GUI facade MSRV
     runs-on: ubuntu-latest
@@ -61,8 +87,54 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.85.0
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --locked -p swr-core -p swr --no-default-features --lib
+      - run: cargo check --locked -p swr-runtime-web -p swr --lib --target wasm32-unknown-unknown
+      - name: Check Tokio and HTTP with a Rust 1.85 consumer resolution
+        run: cargo check --manifest-path tests/msrv/Cargo.toml
+
+  adapter-msrv:
+    name: ${{ matrix.adapter }} / facade MSRV (${{ matrix.rust }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { adapter: nsh, rust: '1.97.0' }
+          - { adapter: gpui-pre, rust: '1.98.0' }
+          - { adapter: gpui, rust: '1.100.0' }
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux platform dependencies
+        if: matrix.adapter != 'nsh'
+        run: &gpui-deps |
+          sudo apt-get update
+          sudo apt-get install -y gcc g++ clang libfontconfig-dev libwayland-dev \
+            libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev pkg-config
+      - name: Check the adapter and the corresponding facade feature
+        run: cargo check --locked -p swr-${{ matrix.adapter }} -p swr --no-default-features --features swr/${{ matrix.adapter }} --lib
+
+  wasm-node:
+    name: Wasm / Node
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Node smoke tests with the locked runner
+        run: bash .github/scripts/test-wasm-node.sh
 
   wasm-test:
     name: wasm smoke
@@ -133,10 +205,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Linux platform dependencies
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc g++ clang libfontconfig-dev libwayland-dev \
-            libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev pkg-config
+        run: *gpui-deps
       - name: Clippy
         run: cargo clippy --locked -p swr-gpui -p swr-gpui-pre --all-targets -- -D warnings
       - name: Test

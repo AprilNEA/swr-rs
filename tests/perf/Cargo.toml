@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["baseline", "legacy"]
+
+[workspace.dependencies]
+tokio = { version = "=1.55.0", default-features = false, features = ["rt-multi-thread", "time", "sync"] }
+
+[package]
+name = "swr-candidate"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+swr-core = { path = "../../crates/swr-core" }
+tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[[test]]
+name = "stress"
+path = "stress/main.rs"

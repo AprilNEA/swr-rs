@@ -25,6 +25,77 @@ The model compares public observations against reference behavior; the
 state-machine properties also inject stale responses and interrupted tasks.
 Use the two HTTP suites with loopback TCP enabled, not a live public endpoint.
 
+### Performance comparisons
+
+[The benchmark workspace](../tests/perf) builds one Rust source file against
+three consumers: `legacy` (crates.io 0.2.1), `baseline` (crates.io 0.3.0) and
+`candidate` (the checkout). The packages are not publishable. They share a
+separate checked-in lockfile. With Python 3.11+ on a quiet machine, run:
+
+```sh
+python3 tests/perf/compare.py                  # baseline -> candidate
+python3 tests/perf/compare.py --historical     # legacy -> baseline
+```
+
+Each command builds both sides separately with `--release --locked`, checks
+the actual core sources and rejects mismatched third-party packages or
+features. Two warm-up pairs precede 100 measured pairs. Each pair runs two
+fresh processes in alternating order, each with two Tokio workers. Use
+`--out <directory>` to retain a run before repeating it. The default is
+`tests/perf/target/results/<pair>/`. Keep `metadata.json`, `raw.csv` (including
+warm-ups) and `summary.csv` together. The summary reports median ns per unit
+and the median and quartiles of **per-pair** percentage changes. Positive
+means slower; the ratio of the two medians is a different statistic.
+
+Hot `peek`, hot `CacheOnly`, 1,000-key `CacheOnly` and eight concurrent
+readers count individual reads. A write unit includes `set` and `peek`; a
+subscription unit includes mount, snapshot and drop. The 64-caller miss
+reports batch time divided by callers, **not** independent request latency.
+All callers must be pending before one shared loader is released. Timings
+include assertions and scheduling, not build time or task teardown.
+
+CI exercises every consumer and archives a six-pair smoke comparison. It
+fails on incorrect results, not timing noise. For trend analysis, repeat on
+the same hardware, workload hash, compiler and lockfile. Re-run both sides
+after any workload change; keep the published baseline fixed until a deliberate
+rebaseline. A checkout matching the release is a useful noise control.
+
+### Capacity and sustained load
+
+CI also runs the checkout's [stress tests](../tests/perf/stress) at small
+sizes (2,000 keys, one virtual day, two real seconds). Run each separately
+for larger measurements; use a release build to avoid debug-only overhead:
+
+```sh
+cd tests/perf
+SWR_KEYS=100000 cargo test --release --locked --test stress high_cardinality -- --nocapture
+SWR_DAYS=30 cargo test --release --locked --test stress virtual_days -- --nocapture
+SWR_SECONDS=900 cargo test --release --locked --test stress wall_clock -- --nocapture
+```
+
+- `high_cardinality` pauses Tokio time, invalidates a family, verifies stale
+  data and sampled reloads, protects a similar prefix and checks every entry
+  after GC. It also bounds scheduling during 10,000 same-interval mounts.
+  Start small: the maximum accepted 500,000 keys can consume substantial RAM.
+- `virtual_days` advances one hour at a time (up to 365 days). It verifies
+  progress, stale data during errors, recovery and pending-loader cancellation.
+  It is a clock test, not elapsed uptime.
+- `wall_clock` uses two Tokio threads with four concurrent callers on one
+  cache for at least the requested seconds (up to 86,400). An epoch touches
+  6,144 new keys, overwrites and reads each, and cancels and reopens 192
+  shared loads while a resident query polls. Each epoch must release its
+  payloads and finish in time. Measurements include the last complete epoch.
+
+The meter tracks SWR tasks and timers, not executor housekeeping. Both must
+drain **before** the executor shuts down. No abort or cache reset counts as
+GC. These workloads use a 100 ms idle timeout to exercise many GC cycles;
+they do not establish a byte cap. To measure peak RSS, time the **test
+executable** printed by `cargo test --release --locked --test stress --no-run`,
+not compilation (`/usr/bin/time -l` on macOS, `-v` on Linux). Pass
+`--exact <test-name> --nocapture` to that executable.
+
+### Workspace checks and minimum Rust versions
+
 The default `swr` dependency doesn't pull in a GUI. To test the workspace
 without any UI adapters, exclude them explicitly:
 
@@ -41,18 +112,39 @@ that baseline with the repository lockfile:
 
 ```sh
 cargo +1.85.0 check --locked -p swr-core -p swr --no-default-features --lib
+rustup target add --toolchain 1.85.0 wasm32-unknown-unknown
+cargo +1.85.0 check --locked -p swr-runtime-web -p swr --lib --target wasm32-unknown-unknown
+cargo +1.85.0 check --manifest-path tests/msrv/Cargo.toml
 ```
 
-## Browser
+The last check imports Tokio and both HTTP integrations from a fresh
+[downstream application](../tests/msrv). The full workspace lock includes
+ICU 2.4, which requires Rust 1.88. The application uses Cargo resolver 3 to
+select dependencies compatible with Rust 1.85 instead. Its lockfile is local;
+delete `tests/msrv/Cargo.lock` to repeat a clean CI resolution. A lockfile
+generated with a newer compiler is not necessarily compatible with Rust 1.85.
 
-Use the `wasm32-unknown-unknown` target. The smoke test needs Node and a
-`wasm-bindgen-test-runner` matching the locked `wasm-bindgen` version. The
-browser suite uses `wasm-pack` and Chrome.
+CI also checks each native adapter **and** its facade feature on the first
+patch release of its declared Rust version. Run each in a separate invocation
+to avoid unifying optional features. These are library checks, not a promise
+about the compiler required by test-only platform dependencies.
+
+```sh
+cargo +1.97.0 check --locked -p swr-nsh -p swr --no-default-features --features swr/nsh --lib
+cargo +1.98.0 check --locked -p swr-gpui-pre -p swr --no-default-features --features swr/gpui-pre --lib
+cargo +1.100.0 check --locked -p swr-gpui -p swr --no-default-features --features swr/gpui --lib
+```
+
+## Wasm: Node and browser
+
+Use the `wasm32-unknown-unknown` target. CI runs `smoke` on Node 24 and
+`browser` on Chrome. The Chrome command skips the Node suite. The Node script
+uses a `wasm-bindgen-test-runner` matching the root lockfile and installs it
+under `target/` if missing or mismatched. It rejects a skipped suite.
 
 ```sh
 cargo check --locked -p swr-core -p swr-runtime-web -p swr --target wasm32-unknown-unknown
-CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
-  cargo test --locked -p swr-runtime-web --target wasm32-unknown-unknown --test smoke
+bash .github/scripts/test-wasm-node.sh
 wasm-pack test --headless --chrome crates/swr-runtime-web
 ```
 
