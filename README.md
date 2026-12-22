@@ -12,7 +12,7 @@ Add these dependencies to `Cargo.toml` for a native Tokio app:
 
 ```toml
 [dependencies]
-swr = "0.1.5"
+swr = "0.1.6"
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 

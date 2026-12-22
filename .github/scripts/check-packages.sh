@@ -23,8 +23,8 @@ gpui-pre = ["swr/gpui-pre", "dep:swr-gpui-pre", "dep:pre"]
 nsh = ["swr/nsh", "dep:swr-nsh"]
 
 [dependencies]
-swr = { version = "0.1.5", default-features = false }
-swr-core = "0.1.2"
+swr = { version = "0.1.6", default-features = false }
+swr-core = "0.1.3"
 swr-gpui = { version = "0.1.3", optional = true }
 swr-gpui-pre = { version = "0.1.1", optional = true }
 swr-nsh = { version = "0.1.1", optional = true }

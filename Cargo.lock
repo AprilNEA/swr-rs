@@ -7637,7 +7637,7 @@ dependencies = [
 
 [[package]]
 name = "swr"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "swr-core",
  "swr-gpui",
@@ -7652,7 +7652,7 @@ dependencies = [
 
 [[package]]
 name = "swr-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "parking_lot",
  "proptest",
