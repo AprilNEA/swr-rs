@@ -1,20 +1,25 @@
-//! Messages exchanged between the cache and its async executor.
+//! Commands and effects exchanged between the cache and its async executor.
 
 use std::sync::Arc;
 
 use tokio::sync::{oneshot, watch};
 
-use super::{Invalidation, MutationResult, MutationToken};
+use super::{
+    EntryId, GcGeneration, Inner, Invalidation, MutationResult, MutationToken, RefreshGeneration,
+    Revalidation, Sequence, SubscriptionId, Transition,
+};
 use crate::erased::{ErasedCompare, ErasedFetcher, ErasedValue};
 use crate::{Instant, QueryKey, QueryOptions, ReadPolicy, Snapshot, SwrEvent};
 
-/// Timer classes scheduled by the machine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TimerKind {
-    /// Entry removal countdown.
-    Gc,
-    /// Background refresh tick.
-    Refresh,
+/// Each input has one result type, but shares the same transition boundary.
+pub(crate) trait Command {
+    type Output;
+    fn apply(self, inner: &mut Inner, ctx: &mut Transition) -> Self::Output;
+}
+
+pub(crate) struct HandleOutput<T = ()> {
+    pub outcome: T,
+    pub effects: Vec<Effect>,
 }
 
 /// What a read or subscription can register on the shared entry.
@@ -27,99 +32,167 @@ pub(crate) struct Registration {
     pub opts: QueryOptions,
 }
 
-/// Sequences restart after GC, so the sequence alone cannot identify a flight.
-pub(crate) struct Flight {
-    pub(super) key: QueryKey,
-    pub(super) incarnation: u64,
-    pub(super) seq: u64,
+pub(crate) struct Read {
+    pub query: Registration,
+    pub policy: ReadPolicy,
 }
 
-/// Inputs to the synchronous state machine.
-pub(crate) enum Event {
-    Read {
-        query: Registration,
-        policy: ReadPolicy,
+pub(crate) enum ReadOutcome {
+    Ready(Snapshot),
+    /// Wait for a commit or fetch failure at or beyond `target`.
+    Wait {
+        target: Sequence,
+        entry: EntryId,
+        /// Only registered consumers need to release a waiter on drop.
+        waiter: Option<WaiterToken>,
+        rx: watch::Receiver<Snapshot>,
     },
-    Subscribe(Registration),
-    /// A `QueryHandle` was dropped. `sub_id` identifies which subscriber's
-    /// options leave the aggregate.
+    NoFetcher,
+}
+
+/// A registered waiter can be released exactly once, even after a rebuild.
+pub(crate) struct WaiterToken(pub(super) EntryId);
+
+impl Command for Read {
+    type Output = ReadOutcome;
+
+    fn apply(self, inner: &mut Inner, ctx: &mut Transition) -> Self::Output {
+        inner.on_read(self.query, self.policy, ctx)
+    }
+}
+
+pub(crate) struct Subscribe(pub Registration);
+
+pub(crate) struct Subscription {
+    pub sub_id: SubscriptionId,
+    pub rx: watch::Receiver<Snapshot>,
+}
+
+impl Command for Subscribe {
+    type Output = Subscription;
+
+    fn apply(self, inner: &mut Inner, ctx: &mut Transition) -> Self::Output {
+        inner.on_subscribe(self.0, ctx)
+    }
+}
+
+pub(crate) struct BeginMutation {
+    pub key: QueryKey,
+    pub optimistic: Option<ErasedValue>,
+}
+
+impl Command for BeginMutation {
+    type Output = MutationToken;
+
+    fn apply(self, inner: &mut Inner, ctx: &mut Transition) -> Self::Output {
+        inner.on_mutate_begin(self.key, self.optimistic, ctx)
+    }
+}
+
+/// Sequences restart after GC, so the sequence alone cannot identify a flight.
+pub(crate) struct Flight {
+    pub(super) entry: EntryId,
+    pub(super) seq: Sequence,
+}
+
+#[derive(Debug)]
+pub(crate) struct TimerToken {
+    pub(super) entry: EntryId,
+    pub(super) kind: TimerKind,
+}
+
+#[derive(Debug)]
+pub(super) enum TimerKind {
+    Gc(GcGeneration),
+    Refresh(RefreshGeneration),
+}
+
+/// Inputs that do not return a value to the caller.
+pub(crate) enum Event {
     Unsubscribe {
         key: QueryKey,
-        sub_id: u64,
+        sub_id: SubscriptionId,
     },
-    /// A direct read stopped waiting, possibly after its entry was rebuilt.
-    WaiterDropped {
-        key: QueryKey,
-        incarnation: u64,
-    },
-    /// A waiting read needs another flight, without adding background intent.
-    WaitPoke {
-        key: QueryKey,
-    },
-    /// Manual revalidation (`handle.revalidate()` / `client.revalidate(key)`).
+    WaiterDropped(WaiterToken),
+    /// Request another flight without adding background intent.
+    WaitPoke(EntryId),
     RevalidateRequested {
         key: QueryKey,
     },
-    /// A completed flight, successful or not, is subject to the same race checks.
     Commit {
         flight: Flight,
         result: Result<ErasedValue, ErasedValue>,
     },
-    /// Synchronous local write (`client.set`).
     MutateSet {
         key: QueryKey,
         value: ErasedValue,
     },
-    /// An async mutation begins; yields a [`MutationToken`].
-    MutateBegin {
-        key: QueryKey,
-        optimistic: Option<ErasedValue>,
-    },
-    /// A mutation finished or its future was dropped. Only the latest
-    /// ticket can change cache data or decide on a closing revalidation.
+    /// Both completion and cancellation consume the original ticket.
     MutateEnd {
         token: MutationToken,
         result: MutationResult,
         revalidate: bool,
     },
-    /// Mark one entry, one resource family, or a cross-type prefix stale.
     Invalidate(Invalidation),
-    /// Environment event broadcast (focus / online).
     Broadcast {
         ev: SwrEvent,
     },
-    /// A scheduled timer fired. Stale generations are ignored.
-    TimerFired {
-        key: QueryKey,
-        kind: TimerKind,
-        generation: u64,
-    },
+    TimerFired(TimerToken),
 }
 
-/// Output side effects. Executed strictly in order, outside the
-/// lock.
+impl Command for Event {
+    type Output = ();
+
+    fn apply(self, inner: &mut Inner, ctx: &mut Transition) {
+        match self {
+            Self::Unsubscribe { key, sub_id } => inner.on_unsubscribe(&key, sub_id, ctx),
+            Self::WaiterDropped(WaiterToken(entry)) => {
+                if let Some(e) = inner.current_entry(&entry) {
+                    e.waiters -= 1;
+                    ctx.mark_touched(&entry.key);
+                }
+            }
+            Self::WaitPoke(entry) => {
+                if let Some(e) = inner.current_entry(&entry) {
+                    e.revalidate(&entry.key, Revalidation::Waiter, ctx);
+                }
+            }
+            Self::RevalidateRequested { key } => {
+                if let Some(e) = inner.entries.get_mut(&key) {
+                    e.revalidate(&key, Revalidation::Manual, ctx);
+                }
+            }
+            Self::Commit { flight, result } => inner.on_commit(&flight, result, ctx),
+            Self::MutateSet { key, value } => inner.on_mutate_set(&key, value, ctx),
+            Self::MutateEnd {
+                token,
+                result,
+                revalidate,
+            } => inner.on_mutate_end(token, result, revalidate, ctx),
+            Self::Invalidate(scope) => inner.on_invalidate(scope, ctx),
+            Self::Broadcast { ev } => inner.on_broadcast(ev, ctx),
+            Self::TimerFired(token) => inner.on_timer(&token, ctx),
+        }
+    }
+}
+
+/// Executed strictly in order, outside the lock.
 pub(crate) enum Effect {
-    /// Run the loader and return its result with the original flight identity.
     StartFetch {
         flight: Flight,
         fetcher: ErasedFetcher,
         cancel: Option<oneshot::Receiver<()>>,
     },
-    /// Drop a retired flight signal outside the state lock. A pending task
-    /// observes channel closure and aborts; a completed task needs no message.
+    /// A pending task observes channel closure and aborts; a completed task
+    /// needs no message. Neither may be woken inside the state lock.
     ReleaseFetchSignal(oneshot::Sender<()>),
-    /// Send at most one snapshot per key, after all `StartFetch` effects.
+    /// One merged snapshot per key, after all `StartFetch` effects.
     Notify {
         tx: Arc<watch::Sender<Snapshot>>,
         snapshot: Snapshot,
     },
-    /// Spawn: sleep until `at`, then feed `TimerFired { key, kind, generation }` back.
-    ScheduleTimer {
-        key: QueryKey,
-        kind: TimerKind,
-        at: Instant,
-        generation: u64,
-    },
+    /// Return the same opaque token when the deadline expires.
+    ScheduleTimer { token: TimerToken, at: Instant },
 }
 
 impl std::fmt::Debug for Effect {
@@ -127,7 +200,7 @@ impl std::fmt::Debug for Effect {
         match self {
             Self::StartFetch { flight, .. } => f
                 .debug_struct("StartFetch")
-                .field("key", &flight.key)
+                .field("entry", &flight.entry)
                 .field("seq", &flight.seq)
                 .finish_non_exhaustive(),
             Self::ReleaseFetchSignal(_) => f.write_str("ReleaseFetchSignal"),
@@ -135,55 +208,11 @@ impl std::fmt::Debug for Effect {
                 .debug_struct("Notify")
                 .field("snapshot", snapshot)
                 .finish_non_exhaustive(),
-            Self::ScheduleTimer {
-                key,
-                kind,
-                at,
-                generation,
-            } => f
+            Self::ScheduleTimer { token, at } => f
                 .debug_struct("ScheduleTimer")
-                .field("key", key)
-                .field("kind", kind)
+                .field("token", token)
                 .field("at", at)
-                .field("generation", generation)
                 .finish(),
         }
     }
-}
-
-/// What a `Read` returns to the caller.
-pub(crate) enum ReadOutcome {
-    /// A snapshot the caller can use immediately.
-    Ready(Snapshot),
-    /// Enter the wait loop until `data_seq >= target` or
-    /// `error_seq >= target`.
-    Wait {
-        target: u64,
-        /// Present only when consumer cancellation is enabled.
-        incarnation: Option<u64>,
-        rx: watch::Receiver<Snapshot>,
-    },
-    /// Nothing cached and no fetcher to run.
-    NoFetcher,
-}
-
-/// Per-event return value for the caller.
-pub(crate) enum Outcome {
-    /// Nothing to return.
-    None,
-    /// Result of a `Read`.
-    Read(ReadOutcome),
-    /// Result of a `Subscribe`.
-    Subscribed {
-        sub_id: u64,
-        rx: watch::Receiver<Snapshot>,
-    },
-    /// Result of a `MutateBegin`.
-    Mutation(MutationToken),
-}
-
-/// Outcome and deferred effects of a single transition.
-pub(crate) struct HandleOutput {
-    pub outcome: Outcome,
-    pub effects: Vec<Effect>,
 }

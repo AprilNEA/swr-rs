@@ -8,7 +8,7 @@ fn commit_err_keeps_data() {
     let k = key("a");
     m.read(&k, ReadPolicy::StaleWhileRevalidate);
     m.commit_ok(&k, 1, 10);
-    let t0 = m.entry(&k).updated_at;
+    let t0 = m.snapshot(&k).updated_at;
 
     m.advance(Duration::from_secs(3));
     let out = m.read(&k, ReadPolicy::StaleWhileRevalidate);
@@ -18,7 +18,7 @@ fn commit_err_keeps_data() {
     assert_eq!(notify_count(&out.effects), 1);
     assert_eq!(start_fetch_seqs(&out.effects), []);
 
-    let e = m.entry(&k);
+    let e = m.snapshot(&k);
     assert_eq!(m.data_u32(&k), Some(10), "data untouched");
     assert_eq!(e.updated_at, t0, "updated_at untouched");
     assert!(e.error.is_some());
@@ -50,7 +50,7 @@ fn effect_order_and_merge() {
     m.mutate_set(&k, 1);
     m.read(&k, ReadPolicy::StaleWhileRevalidate); // store a fetcher
 
-    let (token, _) = m.mutate_begin(&k, Some(2));
+    let token = m.mutate_begin(&k, Some(2));
     // Err + rollback + revalidate: error write, rollback, is_mutating flip and
     // fetch start all in one batch.
     let out = m.handle(Event::MutateEnd {
@@ -111,7 +111,7 @@ fn stale_read_returns_old_value() {
 fn structural_sharing_keeps_the_arc_on_equal_commits() {
     let mut m = Machine::new();
     let k = key("a");
-    let out = m.handle(Event::Subscribe(Registration {
+    let out = m.handle(Subscribe(Registration {
         key: k.clone(),
         fetcher: Some(test_fetcher()),
         compare: Some(erased_eq::<u32>()),
@@ -122,8 +122,8 @@ fn structural_sharing_keeps_the_arc_on_equal_commits() {
     }));
     assert_eq!(start_fetch_seqs(&out.effects), [1]);
     m.commit_ok(&k, 1, 5);
-    let first = m.entry(&k).data.clone().expect("data");
-    let first_at = m.entry(&k).updated_at;
+    let first = m.snapshot(&k).data.expect("data");
+    let first_at = m.snapshot(&k).updated_at;
 
     m.advance(Duration::from_secs(1));
     let out = m.handle(Event::RevalidateRequested { key: k.clone() });
@@ -131,7 +131,7 @@ fn structural_sharing_keeps_the_arc_on_equal_commits() {
     let out = m.commit_ok(&k, 2, 5); // equal content
     assert_eq!(notify_count(&out.effects), 1, "equal commits still notify");
 
-    let e = m.entry(&k);
+    let e = m.snapshot(&k);
     assert!(
         Arc::ptr_eq(&first, e.data.as_ref().expect("data")),
         "old Arc kept on equal commit"
@@ -142,7 +142,7 @@ fn structural_sharing_keeps_the_arc_on_equal_commits() {
     // (c) an unequal commit replaces the value as usual.
     m.handle(Event::RevalidateRequested { key: k.clone() });
     m.commit_ok(&k, 3, 6);
-    let e = m.entry(&k);
+    let e = m.snapshot(&k);
     assert!(!Arc::ptr_eq(&first, e.data.as_ref().expect("data")));
     assert_eq!(m.data_u32(&k), Some(6));
     assert_eq!(e.data_seq, 3);
@@ -162,11 +162,11 @@ fn no_comparator_replaces_the_arc() {
         },
     );
     m.commit_ok(&k, 1, 5);
-    let first = m.entry(&k).data.clone().expect("data");
+    let first = m.snapshot(&k).data.expect("data");
 
     m.handle(Event::RevalidateRequested { key: k.clone() });
     m.commit_ok(&k, 2, 5); // equal content, no comparator
-    let e = m.entry(&k);
+    let e = m.snapshot(&k);
     assert!(
         !Arc::ptr_eq(&first, e.data.as_ref().expect("data")),
         "no comparator: the new Arc replaces the old one"
@@ -182,15 +182,13 @@ fn observer_only_subscription() {
     let k = key("a");
     m.mutate_set(&k, 7);
 
-    let out = m.handle(Event::Subscribe(Registration {
+    let out = m.handle(Subscribe(Registration {
         key: k.clone(),
         fetcher: None,
         compare: None,
         opts: QueryOptions::default(),
     }));
-    let Outcome::Subscribed { .. } = out.outcome else {
-        panic!("observer subscription succeeds");
-    };
+    assert!(m.entry(&k).opts.subs.contains_key(&out.outcome.sub_id));
     assert!(
         start_fetch_seqs(&out.effects).is_empty(),
         "nothing to fetch with"

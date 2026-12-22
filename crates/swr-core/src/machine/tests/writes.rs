@@ -13,7 +13,7 @@ fn mutate_interrupts_inflight() {
     let out = m.commit_ok(&k, 1, 9);
     assert!(out.effects.is_empty(), "dropped commit has no effects");
 
-    let e = m.entry(&k);
+    let e = m.snapshot(&k);
     assert_eq!(m.data_u32(&k), Some(7));
     assert_eq!(e.data_seq, 2);
     assert!(e.inflight.is_none());
@@ -25,13 +25,13 @@ fn mutate_interrupts_inflight() {
 fn out_of_order_after_invalidate() {
     let mut m = Machine::new();
     let k = key("a");
-    let (_, out) = m.subscribe(&k, QueryOptions::default());
+    let out = m.subscribe(&k, QueryOptions::default());
     assert_eq!(start_fetch_seqs(&out.effects), [1]);
 
     let out = m.handle(Event::Invalidate(Invalidation::Prefix(vec![Segment::Str(
         "a".into(),
     )])));
-    // discard_flight consumed seq 2; the refetch is seq 3.
+    // Superseding the flight consumed seq 2; the refetch is seq 3.
     assert_eq!(start_fetch_seqs(&out.effects), [3]);
     assert_eq!(
         notify_count(&out.effects),
@@ -44,9 +44,9 @@ fn out_of_order_after_invalidate() {
     assert_eq!(m.data_u32(&k), None);
 
     m.commit_ok(&k, 3, 20);
-    let e = m.entry(&k);
+    let e = m.snapshot(&k);
     assert_eq!(m.data_u32(&k), Some(20));
-    assert!(e.invalidated_at.is_none());
+    assert!(!m.entry(&k).is_invalidated());
     assert!(e.inflight.is_none());
 }
 
@@ -56,8 +56,8 @@ fn out_of_order_after_invalidate() {
 fn rollback_collision() {
     let mut m = Machine::new();
     let k = key("a");
-    let (token, _) = m.mutate_begin(&k, Some(1));
-    assert_eq!(token.seq, 1);
+    let token = m.mutate_begin(&k, Some(1));
+    assert_eq!(token.seq, Sequence(1));
 
     m.mutate_set(&k, 5);
     let out = m.handle(Event::MutateEnd {
@@ -70,15 +70,15 @@ fn rollback_collision() {
     });
     assert_eq!(notify_count(&out.effects), 1);
 
-    let e = m.entry(&k);
+    let e = m.snapshot(&k);
     assert_eq!(m.data_u32(&k), Some(5), "later write wins; no rollback");
     assert_eq!(e.data_seq, 2);
     assert!(
         e.error.is_none(),
         "a superseded failure did not publish an error"
     );
-    assert!(e.optimistic.is_none());
-    assert_eq!(e.mutation_active, 0);
+    assert!(!e.is_optimistic);
+    assert!(!e.is_mutating);
 }
 
 /// Failed mutation rolls the optimistic write back to the snapshot
@@ -88,19 +88,19 @@ fn normal_rollback() {
     let mut m = Machine::new();
     let k = key("a");
     m.mutate_set(&k, 1);
-    let t0 = m.entry(&k).updated_at;
+    let t0 = m.snapshot(&k).updated_at;
     m.advance(Duration::from_secs(1));
 
-    let (token, _) = m.mutate_begin(&k, Some(9));
+    let token = m.mutate_begin(&k, Some(9));
     assert_eq!(m.data_u32(&k), Some(9), "optimistic value visible");
-    assert_eq!(m.entry(&k).data.as_ref().map(as_u32), Some(1));
+    assert_eq!(m.entry(&k).content.data().map(as_u32), Some(1));
     assert_eq!(
-        m.entry(&k).data_seq,
+        m.snapshot(&k).data_seq,
         1,
         "optimism never advances the committed sequence"
     );
     assert_eq!(
-        m.entry(&k).updated_at,
+        m.snapshot(&k).updated_at,
         t0,
         "optimistic write keeps updated_at"
     );
@@ -115,12 +115,12 @@ fn normal_rollback() {
     });
     assert_eq!(notify_count(&out.effects), 1);
 
-    let e = m.entry(&k);
+    let e = m.snapshot(&k);
     assert_eq!(m.data_u32(&k), Some(1), "rolled back");
     assert_eq!(e.data_seq, 1);
     assert!(e.error.is_none(), "prev_error restored");
     assert_eq!(e.updated_at, t0);
-    assert_eq!(e.mutation_active, 0);
+    assert!(!e.is_mutating);
 }
 
 /// An active mutation vetoes fetch commits; populate writes the result and
@@ -132,7 +132,7 @@ fn mutation_blocks_commit_then_populates() {
     let out = m.read(&k, ReadPolicy::StaleWhileRevalidate);
     assert_eq!(start_fetch_seqs(&out.effects), [1]);
 
-    let (token, _) = m.mutate_begin(&k, None);
+    let token = m.mutate_begin(&k, None);
     let out = m.commit_ok(&k, 1, 10);
     assert!(out.effects.is_empty(), "commit during mutation dropped");
     assert_eq!(m.data_u32(&k), None);
@@ -145,7 +145,7 @@ fn mutation_blocks_commit_then_populates() {
     assert_eq!(m.data_u32(&k), Some(42));
     let fetches = start_fetch_seqs(&out.effects);
     assert_eq!(fetches.len(), 1, "closing revalidation starts one fetch");
-    assert_eq!(m.entry(&k).inflight, Some(fetches[0]));
+    assert_eq!(m.snapshot(&k).inflight, Some(fetches[0]));
 }
 
 /// Prefix invalidation crosses value types; active entries refetch,
@@ -156,7 +156,7 @@ fn prefix_invalidation_across_types() {
     let ka = QueryKey::new::<u32, String>(("user", 1u64));
     let kb = QueryKey::new::<String, String>(("user", 2u64));
 
-    let (_, out) = m.subscribe(&ka, QueryOptions::default());
+    let out = m.subscribe(&ka, QueryOptions::default());
     assert_eq!(start_fetch_seqs(&out.effects), [1]);
     m.handle(Event::MutateSet {
         key: kb.clone(),
@@ -173,12 +173,77 @@ fn prefix_invalidation_across_types() {
     );
 
     let ea = m.entry(&ka);
-    assert!(ea.inflight.is_some(), "active entry refetching");
-    assert!(
-        ea.invalidated_at.is_none(),
-        "refetch converges the invalidation"
-    );
+    assert!(ea.inflight().is_some(), "active entry refetching");
+    assert!(!ea.is_invalidated(), "refetch converges the invalidation");
     let eb = m.entry(&kb);
-    assert!(eb.invalidated_at.is_some(), "idle entry stays marked");
-    assert!(eb.inflight.is_none());
+    assert!(eb.is_invalidated(), "idle entry stays marked");
+    assert!(eb.inflight().is_none());
+}
+
+/// A mark superseded by a newer writer is different from one made during it.
+/// The older writer, exiting last, must honor the winner's decision.
+#[test]
+fn invalidation_is_relative_to_the_latest_writer() {
+    for during in [false, true] {
+        let mut m = Machine::new();
+        let k = key("write");
+        m.mutate_set(&k, 1);
+        m.subscribe(&k, QueryOptions::immutable());
+        let older = m.mutate_begin(&k, Some(2));
+        if !during {
+            m.handle(Event::Invalidate(Invalidation::Exact(k.clone())));
+        }
+        let winner = m.mutate_begin(&k, Some(3));
+        if during {
+            m.handle(Event::Invalidate(Invalidation::Exact(k.clone())));
+        }
+        let out = m.handle(Event::MutateEnd {
+            token: winner,
+            result: MutationResult::Write(CacheWrite::Replace(val(4))),
+            revalidate: false,
+        });
+        assert_eq!(start_fetch_seqs(&out.effects), []);
+        assert!(m.snapshot(&k).is_mutating);
+        assert_eq!(m.entry(&k).is_invalidated(), during);
+        let out = m.handle(Event::MutateEnd {
+            token: older,
+            result: MutationResult::Write(CacheWrite::Replace(val(5))),
+            revalidate: true,
+        });
+        assert_eq!(m.data_u32(&k), Some(4));
+        assert_eq!(start_fetch_seqs(&out.effects).len(), usize::from(during));
+        assert!(!m.snapshot(&k).is_mutating);
+    }
+}
+
+#[test]
+fn set_revokes_queued_revalidation_without_releasing_old_writers() {
+    let mut m = Machine::new();
+    let k = key("write");
+    m.mutate_set(&k, 1);
+    m.subscribe(&k, QueryOptions::immutable());
+    let older = m.mutate_begin(&k, None);
+    let winner = m.mutate_begin(&k, Some(2));
+    m.handle(Event::MutateEnd {
+        token: winner,
+        result: MutationResult::Write(CacheWrite::Invalidate),
+        revalidate: true,
+    });
+    m.mutate_set(&k, 3);
+    assert!(m.snapshot(&k).is_mutating);
+    let out = m.handle(Event::RevalidateRequested { key: k.clone() });
+    assert_eq!(start_fetch_seqs(&out.effects), []);
+    let out = m.handle(Event::MutateEnd {
+        token: older,
+        result: MutationResult::Failed {
+            error: Some(err("late")),
+            rollback: true,
+        },
+        revalidate: true,
+    });
+    assert_eq!(start_fetch_seqs(&out.effects), []);
+    assert_eq!(m.data_u32(&k), Some(3));
+    assert!(!m.entry(&k).is_invalidated());
+    assert!(!m.snapshot(&k).is_mutating);
+    assert!(m.snapshot(&k).error.is_none());
 }

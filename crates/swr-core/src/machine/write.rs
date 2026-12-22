@@ -2,17 +2,17 @@
 //! value; the optimistic overlay is for display only, never a rollback source.
 
 use std::any::TypeId;
+use std::num::NonZeroUsize;
 
-use super::{EntryCore, Inner, Outcome, Transition};
+use super::{Activity, Content, EntryCore, EntryId, Inner, Sequence, Transition};
 use crate::erased::ErasedValue;
-use crate::{CacheWrite, QueryKey, Segment};
+use crate::{CacheWrite, Instant, QueryKey, Segment};
 
 /// Every begin takes a ticket, including writes without an optimistic value.
 #[derive(Debug)]
 pub(crate) struct MutationToken {
-    key: QueryKey,
-    incarnation: u64,
-    pub(super) seq: u64,
+    entry: EntryId,
+    pub(super) seq: Sequence,
 }
 
 pub(crate) enum MutationResult {
@@ -33,59 +33,78 @@ pub(crate) enum Invalidation {
     Prefix(Vec<Segment>),
 }
 
-impl EntryCore {
-    fn invalidate(&mut self, key: &QueryKey, ctx: &mut Transition) {
-        ctx.mark_touched(key);
-        self.invalidated_at = Some(self.seq);
-        if self.mutation_active > 0 {
-            return;
-        }
-        if self.inflight.is_some() {
-            self.discard_flight(ctx);
-        }
-        if self.is_active() && self.can_start_fetch() {
-            self.start_fetch(key, ctx);
-        }
-        ctx.mark_notify(key);
-    }
+/// Only the last writer to start may populate or request a refresh. Earlier
+/// writers still count towards the gate until their tickets are consumed.
+pub(super) struct MutationBatch {
+    pub(super) active: NonZeroUsize,
+    revalidate: bool,
+    invalidation: Option<Mark>,
+}
 
-    fn local_write(&mut self, value: ErasedValue, ctx: &mut Transition) {
-        self.discard_flight(ctx);
-        self.optimistic = None;
-        self.data = Some(value);
-        self.data_seq = self.seq;
-        self.updated_at = Some(ctx.now);
-        self.error = None;
-        self.error_seq = 0;
-    }
+/// Relative to the latest writer. Population clears a prior invalidation,
+/// but must preserve one received while the write was running.
+#[derive(PartialEq, Eq)]
+enum Mark {
+    BeforeWrite,
+    DuringWrite,
+}
 
-    fn apply_mutation(&mut self, result: MutationResult, ctx: &mut Transition) {
+impl MutationBatch {
+    fn apply(
+        &mut self,
+        result: MutationResult,
+        content: &mut Content,
+        seq: &mut Sequence,
+        now: Instant,
+    ) {
         match result {
             MutationResult::Write(CacheWrite::Replace(value)) => {
-                // Population supersedes old dirtiness, not an invalidation
-                // received after this command started.
-                if self.invalidated_at != Some(self.seq) {
-                    self.invalidated_at = None;
+                if self.invalidation == Some(Mark::BeforeWrite) {
+                    self.invalidation = None;
                 }
-                self.local_write(value, ctx);
+                content.commit(value, seq.advance(), now, None);
             }
-            MutationResult::Write(CacheWrite::KeepCommitted) => self.optimistic = None,
+            MutationResult::Write(CacheWrite::KeepCommitted) => content.optimistic = None,
             MutationResult::Write(CacheWrite::Invalidate) => {
-                self.optimistic = None;
-                self.invalidated_at = Some(self.seq);
+                content.optimistic = None;
+                self.invalidation = Some(Mark::DuringWrite);
             }
             MutationResult::KeepDisplayed => {}
             MutationResult::Failed { error, rollback } => {
-                if rollback && self.optimistic.is_some() {
+                if rollback && content.optimistic.is_some() {
                     // Data, its timestamp, and the preceding error never moved.
-                    self.optimistic = None;
+                    content.optimistic = None;
                 } else if let Some(error) = error {
-                    self.error = Some(error);
-                    // Waiting reads must never mistake this for a fetch error.
-                    self.error_seq = 0;
+                    content.fail_mutation(error);
                 }
             }
         }
+    }
+}
+
+impl EntryCore {
+    pub(super) fn is_invalidated(&self) -> bool {
+        match &self.activity {
+            Activity::Invalidated => true,
+            Activity::Mutating(batch) => batch.invalidation.is_some(),
+            Activity::Idle | Activity::Fetching(_) => false,
+        }
+    }
+
+    fn invalidate(&mut self, key: &QueryKey, ctx: &mut Transition) {
+        ctx.mark_touched(key);
+        if let Activity::Mutating(batch) = &mut self.activity {
+            batch.invalidation = Some(Mark::DuringWrite);
+            return;
+        }
+        if self.inflight().is_some() {
+            self.seq.advance();
+        }
+        self.replace_activity(Activity::Invalidated, ctx);
+        if self.is_active() {
+            self.start_fetch(key, ctx);
+        }
+        ctx.mark_notify(key);
     }
 }
 
@@ -97,9 +116,15 @@ impl Inner {
         ctx: &mut Transition,
     ) {
         let e = self.entry_or_create(key);
-        e.local_write(value, ctx);
-        e.invalidated_at = None;
-        e.revalidate_after_mutation = false;
+        // A local set revokes all tickets and pending decisions, but must not
+        // open the gate until every outstanding writer has returned.
+        if let Activity::Mutating(batch) = &mut e.activity {
+            batch.invalidation = None;
+            batch.revalidate = false;
+        } else {
+            e.replace_activity(Activity::Idle, ctx);
+        }
+        e.content.commit(value, e.seq.advance(), ctx.now, None);
         ctx.mark_touched(key);
         ctx.mark_notify(key);
     }
@@ -109,21 +134,31 @@ impl Inner {
         key: QueryKey,
         optimistic: Option<ErasedValue>,
         ctx: &mut Transition,
-    ) -> Outcome {
+    ) -> MutationToken {
         let e = self.entry_or_create(&key);
-        e.mutation_active += 1;
-        // While any mutation is active no new flight can start. Only a new
-        // write can advance this sequence and revoke the ticket.
-        e.discard_flight(ctx);
-        e.optimistic = optimistic;
-        e.revalidate_after_mutation = false;
+        let active = match &e.activity {
+            Activity::Mutating(batch) => batch
+                .active
+                .checked_add(1)
+                .expect("too many live mutations"),
+            _ => NonZeroUsize::MIN,
+        };
+        let batch = MutationBatch {
+            active,
+            revalidate: false,
+            invalidation: e.is_invalidated().then_some(Mark::BeforeWrite),
+        };
+        e.replace_activity(Activity::Mutating(batch), ctx);
+        e.content.optimistic = optimistic;
         ctx.mark_touched(&key);
         ctx.mark_notify(&key);
-        Outcome::Mutation(MutationToken {
-            key,
-            incarnation: e.incarnation,
-            seq: e.seq,
-        })
+        MutationToken {
+            entry: EntryId {
+                key,
+                incarnation: e.incarnation,
+            },
+            seq: e.seq.advance(),
+        }
     }
 
     pub(super) fn on_mutate_end(
@@ -133,36 +168,37 @@ impl Inner {
         revalidate: bool,
         ctx: &mut Transition,
     ) {
-        let MutationToken {
-            key,
-            incarnation,
-            seq,
-        } = token;
-        let Some(e) = self.entries.get_mut(&key) else {
+        let MutationToken { entry, seq } = token;
+        let Some(e) = self.current_entry(&entry) else {
             return;
         };
-        if e.incarnation != incarnation {
+        let Activity::Mutating(batch) = &mut e.activity else {
             return;
-        }
-        // A ticket is owned by exactly one future and consumed exactly once.
-        e.mutation_active -= 1;
+        };
         if seq == e.seq {
-            e.apply_mutation(result, ctx);
-            e.revalidate_after_mutation = revalidate;
+            batch.apply(result, &mut e.content, &mut e.seq, ctx.now);
+            batch.revalidate = revalidate;
         }
-        // A superseded future can be the last one out. It releases the gate,
-        // but cannot replace the latest writer's decision or undo invalidation.
-        if e.mutation_active == 0 {
-            let requested = std::mem::take(&mut e.revalidate_after_mutation);
-            if (requested || (e.invalidated_at.is_some() && e.is_active())) && e.can_start_fetch() {
-                e.start_fetch(&key, ctx);
+        // A superseded future can release the gate, but cannot replace the
+        // winner's decision or undo an intervening invalidation.
+        if let Some(remaining) = NonZeroUsize::new(batch.active.get() - 1) {
+            batch.active = remaining;
+        } else {
+            let requested = batch.revalidate;
+            e.activity = if batch.invalidation.is_some() {
+                Activity::Invalidated
+            } else {
+                Activity::Idle
+            };
+            if requested || (e.is_invalidated() && e.is_active()) {
+                e.start_fetch(&entry.key, ctx);
                 if requested && !e.is_active() {
-                    e.background_intent = true;
+                    e.retain_in_background();
                 }
             }
         }
-        ctx.mark_touched(&key);
-        ctx.mark_notify(&key);
+        ctx.mark_touched(&entry.key);
+        ctx.mark_notify(&entry.key);
     }
 
     pub(super) fn on_invalidate(&mut self, scope: Invalidation, ctx: &mut Transition) {

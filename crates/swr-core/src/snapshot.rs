@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::Instant;
 use crate::erased::{ErasedValue, downcast_value};
+use crate::machine::SnapshotVersion;
 use crate::marker::{MaybeSend, MaybeSync};
 
 /// Type-erased, watch-channel-visible state of one entry.
@@ -33,7 +34,7 @@ pub struct Snapshot {
     /// Monotonic notification version. Guards the watch channel against a
     /// stale `Notify` overtaking a newer one across batches (see the notify
     /// version guard in the client shell).
-    pub(crate) version: u64,
+    pub(crate) version: SnapshotVersion,
 }
 
 impl Snapshot {
@@ -47,7 +48,7 @@ impl Snapshot {
             inflight: None,
             is_mutating: false,
             updated_at: None,
-            version: 0,
+            version: SnapshotVersion::default(),
         }
     }
 

@@ -6,12 +6,12 @@ use std::sync::Arc;
 use std::task::Poll;
 
 use super::Shared;
-use crate::machine::{Effect, Event, HandleOutput, Outcome};
+use crate::machine::{Command, Effect, Event, HandleOutput};
 
 impl Shared {
-    pub(crate) fn dispatch(self: &Arc<Self>, event: Event) -> Outcome {
+    pub(crate) fn dispatch<C: Command>(self: &Arc<Self>, command: C) -> C::Output {
         let now = self.runtime.now();
-        let HandleOutput { outcome, effects } = self.inner.lock().handle(event, now);
+        let HandleOutput { outcome, effects } = self.inner.lock().handle(command, now);
         // Loading, spawning, notifying and dropping signals can all wake other
         // tasks. The temporary lock guard above must not outlive its statement.
         for effect in effects {
@@ -60,22 +60,13 @@ impl Shared {
                     true
                 });
             }
-            Effect::ScheduleTimer {
-                key,
-                kind,
-                at,
-                generation,
-            } => {
+            Effect::ScheduleTimer { token, at } => {
                 let weak = Arc::downgrade(self);
                 let runtime = Arc::clone(&self.runtime);
                 self.runtime.spawn(Box::pin(async move {
                     runtime.sleep_until(at).await;
                     if let Some(shared) = weak.upgrade() {
-                        shared.dispatch(Event::TimerFired {
-                            key,
-                            kind,
-                            generation,
-                        });
+                        shared.dispatch(Event::TimerFired(token));
                     }
                 }));
             }

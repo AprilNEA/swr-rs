@@ -12,6 +12,7 @@ mod client {
     mod reads;
     mod retry;
     mod subscriptions;
+    mod timers;
 }
 
 /// Counter-based fetcher: returns 1, 2, 3, ... per call.

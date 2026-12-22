@@ -9,6 +9,8 @@ use parking_lot::Mutex;
 use swr_core::{SwrClient, WeakSwrClient};
 use tokio::sync::oneshot;
 
+mod model;
+
 type ReadGate = oneshot::Receiver<Result<u32, String>>;
 
 #[derive(Clone)]

@@ -1,5 +1,5 @@
-//! Property tests: random event sequences preserve the seq invariants.
-//! Debug assertions inside `handle` run as part of every case.
+//! Mix reads, writes and delayed callbacks. Drive the machine with the same
+//! single-use tokens that the asynchronous shell receives from its effects.
 
 use proptest::prelude::*;
 
@@ -32,7 +32,11 @@ impl From<WriteResult> for MutationResult {
 #[derive(Debug, Clone)]
 enum Op {
     Read(ReadPolicy),
-    Subscribe,
+    Subscribe {
+        poll: Option<u16>,
+        gc: u16,
+    },
+    DropWaiter(u8),
     Unsubscribe(u8),
     Revalidate,
     CommitPending {
@@ -58,8 +62,7 @@ enum Op {
     },
     Invalidate,
     Broadcast(SwrEvent),
-    TimerGc(u64),
-    TimerRefresh(u64),
+    FireTimer(u8),
     Advance(u16),
 }
 
@@ -71,7 +74,9 @@ fn op_strategy() -> impl Strategy<Value = Op> {
             ReadPolicy::CacheOnly
         ])
         .prop_map(Op::Read),
-        Just(Op::Subscribe),
+        (prop::option::of(1u16..5000), 0u16..5000)
+            .prop_map(|(poll, gc)| Op::Subscribe { poll, gc }),
+        any::<u8>().prop_map(Op::DropWaiter),
         any::<u8>().prop_map(Op::Unsubscribe),
         Just(Op::Revalidate),
         (any::<u8>(), any::<bool>()).prop_map(|(pick, ok)| Op::CommitPending { pick, ok }),
@@ -98,135 +103,205 @@ fn op_strategy() -> impl Strategy<Value = Op> {
             .prop_map(|(pick, rollback)| Op::MutateAbort { pick, rollback }),
         Just(Op::Invalidate),
         prop::sample::select(vec![SwrEvent::Focus, SwrEvent::Online]).prop_map(Op::Broadcast),
-        (0u64..6).prop_map(Op::TimerGc),
-        (0u64..6).prop_map(Op::TimerRefresh),
+        any::<u8>().prop_map(Op::FireTimer),
         (0u16..5000).prop_map(Op::Advance),
     ]
 }
 
-fn check_invariants(inner: &Inner, now: Instant) {
-    for (k, e) in &inner.entries {
-        assert!(e.data_seq <= e.seq, "data_seq <= seq for {k:?}");
-        assert!(e.error_seq <= e.seq, "error_seq <= seq for {k:?}");
-        if let Some(s) = e.inflight {
-            assert_eq!(s, e.seq, "inflight seq equals entry seq for {k:?}");
-            assert_eq!(
-                e.mutation_active, 0,
-                "no flight during a mutation for {k:?}"
-            );
-        }
-        if e.optimistic.is_some() {
-            assert!(e.data_seq < e.seq, "overlay cannot be committed for {k:?}");
-            assert!(e.is_stale(Duration::MAX, now));
-        }
-        assert_eq!(e.data.is_some(), e.data_seq != 0);
-        if e.error_seq != 0 {
-            assert!(e.error.is_some());
-        }
-        if e.revalidate_after_mutation {
-            assert!(e.mutation_active > 0);
-        }
-    }
-}
-
-fn pick<T>(items: &mut Vec<T>, pick: u8) -> Option<T> {
-    if items.is_empty() {
-        None
-    } else {
-        Some(items.remove(usize::from(pick) % items.len()))
-    }
-}
-
-fn registration(key: &QueryKey) -> Registration {
-    Registration {
-        key: key.clone(),
-        fetcher: Some(test_fetcher()),
-        compare: None,
-        opts: QueryOptions::default(),
-    }
+fn pick<T>(items: &mut Vec<T>, index: u8) -> Option<T> {
+    (!items.is_empty()).then(|| items.swap_remove(usize::from(index) % items.len()))
 }
 
 fn response(ok: bool) -> Result<ErasedValue, ErasedValue> {
     if ok { Ok(val(0)) } else { Err(err("e")) }
 }
 
+/// Incarnation zero is never issued, even when the sequence aliases a flight.
+fn foreign_commit(k: &QueryKey, seq: u64, ok: bool) -> Event {
+    let entry = EntryId {
+        key: k.clone(),
+        incarnation: Incarnation::default(),
+    };
+    Event::Commit {
+        flight: Flight {
+            entry,
+            seq: Sequence(seq),
+        },
+        result: response(ok),
+    }
+}
+
+#[derive(Default)]
+struct Pending {
+    flights: Vec<Flight>,
+    timers: Vec<(Instant, TimerToken)>,
+    subs: Vec<SubscriptionId>,
+    waiters: Vec<WaiterToken>,
+    writes: Vec<MutationToken>,
+}
+
+impl Pending {
+    fn step(&mut self, m: &mut Machine, k: &QueryKey, op: Op) -> Option<Vec<Effect>> {
+        let effects = match op {
+            Op::Read(policy) => {
+                let out = m.read(k, policy);
+                if let ReadOutcome::Wait {
+                    waiter: Some(token),
+                    ..
+                } = out.outcome
+                {
+                    self.waiters.push(token);
+                }
+                out.effects
+            }
+            Op::DropWaiter(p) => {
+                m.handle(Event::WaiterDropped(pick(&mut self.waiters, p)?))
+                    .effects
+            }
+            Op::Subscribe { poll, gc } => {
+                let out = m.subscribe(
+                    k,
+                    QueryOptions {
+                        refresh_interval: poll.map(|ms| Duration::from_millis(u64::from(ms))),
+                        gc_time: Duration::from_millis(u64::from(gc)),
+                        ..QueryOptions::default()
+                    },
+                );
+                self.subs.push(out.outcome.sub_id);
+                out.effects
+            }
+            Op::Unsubscribe(p) => m.unsubscribe(k, pick(&mut self.subs, p)?).effects,
+            Op::Revalidate => {
+                m.handle(Event::RevalidateRequested { key: k.clone() })
+                    .effects
+            }
+            Op::CommitPending { pick: p, ok } => {
+                let flight = pick(&mut self.flights, p)?;
+                m.handle(Event::Commit {
+                    flight,
+                    result: response(ok),
+                })
+                .effects
+            }
+            Op::CommitJunk { seq, ok } => {
+                assert!(m.handle(foreign_commit(k, seq, ok)).effects.is_empty());
+                Vec::new()
+            }
+            Op::MutateSet(v) => m.mutate_set(k, v).effects,
+            Op::MutateBegin { optimistic } => {
+                let out = m.handle(BeginMutation {
+                    key: k.clone(),
+                    optimistic: optimistic.map(val),
+                });
+                self.writes.push(out.outcome);
+                out.effects
+            }
+            Op::MutateCommit {
+                pick: p,
+                result,
+                revalidate,
+            } => {
+                m.handle(Event::MutateEnd {
+                    token: pick(&mut self.writes, p)?,
+                    result: result.into(),
+                    revalidate,
+                })
+                .effects
+            }
+            Op::MutateAbort { pick: p, rollback } => {
+                m.handle(Event::MutateEnd {
+                    token: pick(&mut self.writes, p)?,
+                    result: MutationResult::Failed {
+                        error: None,
+                        rollback,
+                    },
+                    revalidate: true,
+                })
+                .effects
+            }
+            Op::Invalidate => {
+                m.handle(Event::Invalidate(Invalidation::Exact(k.clone())))
+                    .effects
+            }
+            Op::Broadcast(ev) => m.handle(Event::Broadcast { ev }).effects,
+            Op::FireTimer(p) => {
+                let (at, token) = pick(&mut self.timers, p)?;
+                m.now = m.now.max(at);
+                m.handle(Event::TimerFired(token)).effects
+            }
+            Op::Advance(ms) => {
+                m.advance(Duration::from_millis(u64::from(ms)));
+                Vec::new()
+            }
+        };
+        Some(effects)
+    }
+
+    fn check(&self, m: &Machine, k: &QueryKey) {
+        let Some(e) = m.inner.entries.get(k) else {
+            assert!(self.subs.is_empty() && self.waiters.is_empty() && self.writes.is_empty());
+            return;
+        };
+        let snapshot = e.snapshot_now();
+        assert_eq!(e.opts.subs.len(), self.subs.len());
+        assert_eq!(e.waiters, self.waiters.len());
+        let active = match &e.activity {
+            Activity::Mutating(batch) => batch.active.get(),
+            _ => 0,
+        };
+        assert_eq!(active, self.writes.len());
+        assert_eq!(snapshot.is_mutating, !self.writes.is_empty());
+        assert!(snapshot.data_seq <= e.seq.get());
+        assert!(snapshot.error_seq <= e.seq.get());
+        if let Some(seq) = snapshot.inflight {
+            assert!(!snapshot.is_mutating);
+            assert_eq!(seq, e.seq.get());
+            assert_eq!(
+                self.flights
+                    .iter()
+                    .filter(|f| f.entry.incarnation == e.incarnation && f.seq.get() == seq)
+                    .count(),
+                1
+            );
+        }
+        if snapshot.is_optimistic {
+            assert!(snapshot.data_seq < e.seq.get());
+            assert!(e.is_stale(Duration::MAX, m.now));
+        }
+        assert_eq!(e.content.data().is_some(), snapshot.data_seq != 0);
+        assert_eq!(snapshot.updated_at.is_some(), snapshot.data_seq != 0);
+        if snapshot.error_seq != 0 {
+            assert!(snapshot.error.is_some());
+        }
+    }
+}
+
 proptest! {
     #[test]
     fn random_event_sequences_preserve_invariants(
-        ops in proptest::collection::vec(op_strategy(), 1..100)
+        ops in proptest::collection::vec(op_strategy(), 1..100),
+        cancel in any::<bool>(),
     ) {
-        let Machine { mut inner, mut now } = Machine::new();
+        let mut m = Machine::new();
+        if cancel {
+            m.inner.cancellation_policy = CancellationPolicy::CancelWhenUnused;
+        }
         let k = key("k");
-        let mut pending_fetches: Vec<Flight> = Vec::new();
-        let mut subs: Vec<u64> = Vec::new();
-        let mut tokens: Vec<MutationToken> = Vec::new();
+        let mut pending = Pending::default();
         for op in ops {
-            let ev = match op {
-                Op::Read(policy) => Event::Read { query: registration(&k), policy },
-                Op::Subscribe => Event::Subscribe(registration(&k)),
-                Op::Unsubscribe(p) => match pick(&mut subs, p) {
-                    Some(sub_id) => Event::Unsubscribe { key: k.clone(), sub_id },
-                    None => continue,
-                },
-                Op::Revalidate => Event::RevalidateRequested { key: k.clone() },
-                Op::CommitPending { pick: p, ok } => {
-                    let Some(flight) = pick(&mut pending_fetches, p) else { continue };
-                    Event::Commit { flight, result: response(ok) }
-                }
-                Op::CommitJunk { seq, ok } => {
-                    // Generate stale identities, not forged current ones.
-                    if pending_fetches.iter().any(|flight| flight.seq == seq) {
-                        continue;
+            let Some(effects) = pending.step(&mut m, &k, op) else { continue };
+            assert!(notify_count(&effects) <= 1);
+            for effect in effects {
+                match effect {
+                    Effect::StartFetch { flight, cancel: signal, .. } => {
+                        assert_eq!(signal.is_some(), cancel);
+                        pending.flights.push(flight);
                     }
-                    let flight = Flight { key: k.clone(), incarnation: seq % 3, seq };
-                    Event::Commit { flight, result: response(ok) }
-                }
-                Op::MutateSet(v) => Event::MutateSet { key: k.clone(), value: val(v) },
-                Op::MutateBegin { optimistic } => Event::MutateBegin {
-                    key: k.clone(),
-                    optimistic: optimistic.map(val),
-                },
-                Op::MutateCommit { pick: p, result, revalidate } => {
-                    let Some(token) = pick(&mut tokens, p) else { continue };
-                    Event::MutateEnd { token, result: result.into(), revalidate }
-                }
-                Op::MutateAbort { pick: p, rollback } => match pick(&mut tokens, p) {
-                    Some(token) => Event::MutateEnd {
-                        token,
-                        result: MutationResult::Failed { error: None, rollback },
-                        revalidate: true,
-                    },
-                    None => continue,
-                },
-                Op::Invalidate => Event::Invalidate(Invalidation::Prefix(vec![Segment::Str("k".into())])),
-                Op::Broadcast(ev) => Event::Broadcast { ev },
-                Op::TimerGc(generation) => Event::TimerFired {
-                    key: k.clone(),
-                    kind: TimerKind::Gc,
-                    generation,
-                },
-                Op::TimerRefresh(generation) => Event::TimerFired {
-                    key: k.clone(),
-                    kind: TimerKind::Refresh,
-                    generation,
-                },
-                Op::Advance(ms) => {
-                    now += Duration::from_millis(u64::from(ms));
-                    continue;
-                }
-            };
-            let out = inner.handle(ev, now);
-            match out.outcome {
-                Outcome::Subscribed { sub_id, .. } => subs.push(sub_id),
-                Outcome::Mutation(token) => tokens.push(token),
-                _ => {}
-            }
-            for effect in out.effects {
-                if let Effect::StartFetch { flight, .. } = effect {
-                    pending_fetches.push(flight);
+                    Effect::ScheduleTimer { token, at } => pending.timers.push((at, token)),
+                    Effect::Notify { .. } | Effect::ReleaseFetchSignal(_) => {}
                 }
             }
-            check_invariants(&inner, now);
+            pending.check(&m, &k);
         }
     }
 }

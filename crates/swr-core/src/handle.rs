@@ -8,21 +8,40 @@ use tokio::sync::watch;
 use crate::client::Shared;
 use crate::error::Closed;
 use crate::key::QueryKey;
-use crate::machine::Event;
+use crate::machine::{Event, SubscriptionId};
 use crate::marker::{MaybeSend, MaybeSync};
 use crate::snapshot::{QueryState, Snapshot};
+
+type Invariant<T> = PhantomData<fn(T) -> T>;
 
 /// A long-lived subscription to one key. Dropping the handle unsubscribes.
 ///
 /// The intended consumption pattern is `snapshot()` + `changed().await`: a
 /// server loop awaits `changed` and re-reads the snapshot; a UI adapter sets a
 /// signal after each `changed`.
+///
+/// Both types must match the exact types registered with the cache, even
+/// when one function pointer type is a subtype of another.
+///
+/// ```compile_fail,E0308
+/// use swr_core::QueryHandle;
+/// fn change_data(h: QueryHandle<fn(&str), ()>) {
+///     let _: QueryHandle<fn(&'static str), ()> = h;
+/// }
+/// ```
+/// ```compile_fail,E0308
+/// use swr_core::QueryHandle;
+/// fn change_error(h: QueryHandle<(), fn(&str)>) {
+///     let _: QueryHandle<(), fn(&'static str)> = h;
+/// }
+/// ```
 #[must_use = "dropping the handle immediately unsubscribes from the query"]
 pub struct QueryHandle<T, E> {
     rx: watch::Receiver<Snapshot>,
-    sub_id: u64,
+    sub_id: SubscriptionId,
     revalidator: Revalidator,
-    _types: PhantomData<fn() -> (T, E)>,
+    // The erased channel must retain its original (T, E) identity.
+    invariant: Invariant<(T, E)>,
 }
 
 impl<T, E> QueryHandle<T, E>
@@ -33,14 +52,14 @@ where
     pub(crate) fn new(
         rx: watch::Receiver<Snapshot>,
         key: QueryKey,
-        sub_id: u64,
+        sub_id: SubscriptionId,
         shared: Weak<Shared>,
     ) -> Self {
         Self {
             rx,
             sub_id,
             revalidator: Revalidator { shared, key },
-            _types: PhantomData,
+            invariant: PhantomData,
         }
     }
 

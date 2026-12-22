@@ -8,30 +8,40 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 
-use crate::erased::{ErasedCompare, ErasedFetcher, ErasedValue};
+use crate::erased::{ErasedCompare, ErasedFetcher};
 use crate::key::QueryKey;
 use crate::options::QueryOptions;
 use crate::snapshot::Snapshot;
 use crate::{CancellationPolicy, Instant};
 
+mod activity;
+mod content;
 mod event;
+mod identity;
 mod lifecycle;
 mod read;
 #[cfg(test)]
 mod tests;
 mod write;
 
-pub(crate) use event::{Effect, Event, HandleOutput, Outcome, ReadOutcome, Registration};
-use event::{Flight, TimerKind};
+use activity::Activity;
+use content::Content;
+pub(crate) use event::{
+    BeginMutation, Command, Effect, Event, HandleOutput, Read, ReadOutcome, Registration,
+    Subscribe, Subscription, WaiterToken,
+};
+use event::{Flight, TimerKind, TimerToken};
+pub(crate) use identity::{EntryId, Sequence, SnapshotVersion, SubscriptionId};
+use identity::{GcGeneration, Incarnation, RefreshGeneration};
 use read::Revalidation;
 pub(crate) use write::{Invalidation, MutationResult, MutationToken};
 
 /// Option aggregation across active subscribers plus the latest read.
 #[derive(Default)]
 struct EntryOptions {
-    subs: HashMap<u64, QueryOptions>,
+    subs: HashMap<SubscriptionId, QueryOptions>,
     /// `gc_time` from the most recent `Read`/`Subscribe` touch.
     /// Subscriptions are included so a sole subscriber's
     /// `gc_time` still applies after it unsubscribes.
@@ -88,32 +98,14 @@ impl EntryOptions {
 struct EntryCore {
     /// Distinguishes this entry from earlier entries under the same key.
     /// After GC, a late response may have the same sequence as a new flight.
-    incarnation: u64,
-
-    // ---- committed values (independent of the display overlay) ----
-    data: Option<ErasedValue>,
-    error: Option<ErasedValue>,
-    data_seq: u64,
-    error_seq: u64,
-    updated_at: Option<Instant>,
-
-    // ---- race control ----
-    seq: u64,
-    inflight: Option<u64>,
-    cancel: Option<oneshot::Sender<()>>,
+    incarnation: Incarnation,
+    content: Content,
+    activity: Activity,
+    seq: Sequence,
     cancellation_policy: CancellationPolicy,
     waiters: usize,
-    background_intent: bool,
-    mutation_active: usize,
-    /// Entry sequence at invalidation, to distinguish marks made before
-    /// the latest mutation from those made while it was running.
-    invalidated_at: Option<u64>,
-    optimistic: Option<ErasedValue>,
-    revalidate_after_mutation: bool,
-
-    // ---- lifecycle ----
-    gc_gen: u64,
-    refresh_gen: u64,
+    gc_gen: GcGeneration,
+    refresh_gen: RefreshGeneration,
     /// Focus-triggered revalidation is suppressed until this instant
     /// (SWR's `focusThrottleInterval`). Re-armed on each accepted focus event.
     focus_blocked_until: Option<Instant>,
@@ -128,52 +120,45 @@ struct EntryCore {
     // ---- notification ----
     /// Monotonic snapshot version; lets the shell drop watch sends that would
     /// run behind a newer snapshot published by a racing commit.
-    snap_version: u64,
+    snap_version: SnapshotVersion,
     tx: Arc<watch::Sender<Snapshot>>,
 }
 
 impl EntryCore {
-    fn new(incarnation: u64, cancellation_policy: CancellationPolicy) -> Self {
+    fn new(incarnation: Incarnation, cancellation_policy: CancellationPolicy) -> Self {
         let (tx, _) = watch::channel(Snapshot::empty());
         Self {
             incarnation,
-            data: None,
-            error: None,
-            data_seq: 0,
-            error_seq: 0,
-            updated_at: None,
-            seq: 0,
-            inflight: None,
-            cancel: None,
+            content: Content::default(),
+            activity: Activity::Idle,
+            seq: Sequence::default(),
             cancellation_policy,
             waiters: 0,
-            background_intent: false,
-            mutation_active: 0,
-            invalidated_at: None,
-            optimistic: None,
-            revalidate_after_mutation: false,
-            gc_gen: 0,
-            refresh_gen: 0,
+            gc_gen: GcGeneration::default(),
+            refresh_gen: RefreshGeneration::default(),
             focus_blocked_until: None,
             fetcher: None,
             compare: None,
             opts: EntryOptions::default(),
-            snap_version: 0,
+            snap_version: SnapshotVersion::default(),
             tx: Arc::new(tx),
         }
     }
 
-    fn can_start_fetch(&self) -> bool {
-        self.fetcher.is_some() && self.mutation_active == 0 && self.inflight.is_none()
+    fn id(&self, key: &QueryKey) -> EntryId {
+        EntryId {
+            key: key.clone(),
+            incarnation: self.incarnation,
+        }
     }
 
     /// An unrepresentable deadline (`updated_at +
     /// stale_time` overflows, e.g. `QueryOptions::immutable()`) means the
     /// entry never goes stale by time.
     fn is_stale(&self, stale_time: Duration, now: Instant) -> bool {
-        self.optimistic.is_some()
-            || self.invalidated_at.is_some()
-            || self.updated_at.is_none_or(|t| {
+        self.content.optimistic.is_some()
+            || self.is_invalidated()
+            || self.content.updated_at().is_none_or(|t| {
                 t.checked_add(stale_time)
                     .is_some_and(|deadline| now >= deadline)
             })
@@ -183,54 +168,13 @@ impl EntryCore {
         !self.opts.subs.is_empty()
     }
 
-    /// Fence off a late result and release the cancellation signal outside the lock.
-    fn discard_flight(&mut self, ctx: &mut Transition) {
-        self.seq += 1;
-        self.inflight = None;
-        self.release_signal(ctx);
-    }
-
-    fn release_signal(&mut self, ctx: &mut Transition) {
-        if let Some(cancel) = self.cancel.take() {
-            ctx.effects.push(Effect::ReleaseFetchSignal(cancel));
-        }
-        self.background_intent = false;
-    }
-
-    fn displayed(&self) -> Option<&ErasedValue> {
-        self.optimistic.as_ref().or(self.data.as_ref())
-    }
-
-    /// Entry is idle: eligible for the GC countdown.
     fn is_quiescent(&self) -> bool {
-        !self.is_active()
-            && self.waiters == 0
-            && self.mutation_active == 0
-            && self.inflight.is_none()
-    }
-
-    fn build_snapshot(&self, version: u64) -> Snapshot {
-        Snapshot {
-            data: self.displayed().cloned(),
-            is_optimistic: self.optimistic.is_some(),
-            error: self.error.clone(),
-            data_seq: self.data_seq,
-            error_seq: self.error_seq,
-            inflight: self.inflight,
-            is_mutating: self.mutation_active > 0,
-            updated_at: self.updated_at,
-            version,
-        }
-    }
-
-    /// Snapshot of the current state without consuming a notify version.
-    fn snapshot_now(&self) -> Snapshot {
-        self.build_snapshot(self.snap_version)
+        !self.has_consumers() && self.is_idle()
     }
 }
 
 /// Per-`handle()` working set: effects plus ordered, deduplicated key marks.
-struct Transition {
+pub(crate) struct Transition {
     now: Instant,
     effects: Vec<Effect>,
     /// Keys needing a `Notify`; flushed as one merged send per key,
@@ -277,9 +221,9 @@ impl Transition {
 pub(crate) struct Inner {
     entries: HashMap<QueryKey, EntryCore>,
     defaults: QueryOptions,
-    next_sub_id: u64,
+    next_sub_id: SubscriptionId,
     /// Incarnation counter for newly created entries.
-    next_incarnation: u64,
+    next_incarnation: Incarnation,
     cancellation_policy: CancellationPolicy,
 }
 
@@ -296,8 +240,8 @@ impl Inner {
         Self {
             entries: HashMap::new(),
             defaults,
-            next_sub_id: 0,
-            next_incarnation: 0,
+            next_sub_id: SubscriptionId::default(),
+            next_incarnation: Incarnation::default(),
             cancellation_policy,
         }
     }
@@ -307,77 +251,15 @@ impl Inner {
         self.entries.get(key).map(EntryCore::snapshot_now)
     }
 
-    /// Mutation entry point: feed one event, get the outcome plus effects.
-    /// Pure and synchronous; the caller executes effects in order
-    /// outside the lock.
-    pub(crate) fn handle(&mut self, ev: Event, now: Instant) -> HandleOutput {
+    /// Every command runs once under the lock. All commands share the same
+    /// lifecycle rules and publish their merged snapshots last.
+    pub(crate) fn handle<C: Command>(
+        &mut self,
+        command: C,
+        now: Instant,
+    ) -> HandleOutput<C::Output> {
         let mut ctx = Transition::new(now);
-        let outcome = match ev {
-            Event::Read { query, policy } => Outcome::Read(self.on_read(query, policy, &mut ctx)),
-            Event::Subscribe(query) => self.on_subscribe(query, &mut ctx),
-            Event::Unsubscribe { key, sub_id } => {
-                self.on_unsubscribe(&key, sub_id, &mut ctx);
-                Outcome::None
-            }
-            Event::WaiterDropped { key, incarnation } => {
-                if let Some(e) = self
-                    .entries
-                    .get_mut(&key)
-                    .filter(|e| e.incarnation == incarnation)
-                {
-                    debug_assert!(e.waiters > 0);
-                    e.waiters -= 1;
-                    ctx.mark_touched(&key);
-                }
-                Outcome::None
-            }
-            Event::WaitPoke { key } => {
-                self.on_revalidate_requested(&key, Revalidation::Waiter, &mut ctx);
-                Outcome::None
-            }
-            Event::RevalidateRequested { key } => {
-                self.on_revalidate_requested(&key, Revalidation::Manual, &mut ctx);
-                Outcome::None
-            }
-            Event::Commit { flight, result } => {
-                self.on_commit(&flight, result, &mut ctx);
-                Outcome::None
-            }
-            Event::MutateSet { key, value } => {
-                self.on_mutate_set(&key, value, &mut ctx);
-                Outcome::None
-            }
-            Event::MutateBegin { key, optimistic } => {
-                self.on_mutate_begin(key, optimistic, &mut ctx)
-            }
-            Event::MutateEnd {
-                token,
-                result,
-                revalidate,
-            } => {
-                self.on_mutate_end(token, result, revalidate, &mut ctx);
-                Outcome::None
-            }
-            Event::Invalidate(scope) => {
-                self.on_invalidate(scope, &mut ctx);
-                Outcome::None
-            }
-            Event::Broadcast { ev } => {
-                self.on_broadcast(ev, &mut ctx);
-                Outcome::None
-            }
-            Event::TimerFired {
-                key,
-                kind,
-                generation,
-            } => {
-                match kind {
-                    TimerKind::Gc => self.on_timer_gc(&key, generation),
-                    TimerKind::Refresh => self.on_timer_refresh(&key, generation, &mut ctx),
-                }
-                Outcome::None
-            }
-        };
+        let outcome = command.apply(self, &mut ctx);
         self.post_rules(&mut ctx);
         self.flush_notifies(&mut ctx);
         HandleOutput {
@@ -389,10 +271,14 @@ impl Inner {
     /// Fetch-or-create with a fresh incarnation on insert.
     fn entry_or_create(&mut self, key: &QueryKey) -> &mut EntryCore {
         self.entries.entry(key.clone()).or_insert_with(|| {
-            let incarnation = self.next_incarnation;
-            self.next_incarnation += 1;
-            EntryCore::new(incarnation, self.cancellation_policy)
+            EntryCore::new(self.next_incarnation.advance(), self.cancellation_policy)
         })
+    }
+
+    fn current_entry(&mut self, id: &EntryId) -> Option<&mut EntryCore> {
+        self.entries
+            .get_mut(&id.key)
+            .filter(|e| e.incarnation == id.incarnation)
     }
 
     /// Append one merged `Notify` per marked key, after every
@@ -402,8 +288,8 @@ impl Inner {
             let Some(e) = self.entries.get_mut(&key) else {
                 continue;
             };
-            e.snap_version += 1;
-            let snapshot = e.build_snapshot(e.snap_version);
+            e.snap_version.advance();
+            let snapshot = e.snapshot_now();
             ctx.effects.push(Effect::Notify {
                 tx: Arc::clone(&e.tx),
                 snapshot,
@@ -413,9 +299,13 @@ impl Inner {
 
     /// Test hook: force-remove an entry, simulating a completed GC.
     #[cfg(test)]
-    pub(crate) fn remove_entry_for_test(&mut self, key: &QueryKey) -> Option<oneshot::Sender<()>> {
-        self.entries
-            .remove(key)
-            .and_then(|mut entry| entry.cancel.take())
+    pub(crate) fn remove_entry_for_test(
+        &mut self,
+        key: &QueryKey,
+    ) -> Option<tokio::sync::oneshot::Sender<()>> {
+        match self.entries.remove(key)?.activity {
+            Activity::Fetching(activity::InFlight::Cancellable { signal, .. }) => Some(signal),
+            _ => None,
+        }
     }
 }

@@ -11,7 +11,10 @@ use crate::error::FetchError;
 use crate::fetcher::{self, Fetcher};
 use crate::handle::QueryHandle;
 use crate::key::{IntoKeyPrefix, IntoQueryKey, QueryKey};
-use crate::machine::{Event, Inner, Invalidation, Outcome, ReadOutcome, Registration};
+use crate::machine::{
+    EntryId, Event, Inner, Invalidation, Read, ReadOutcome, Registration, Sequence, Subscribe,
+    Subscription, WaiterToken,
+};
 use crate::marker::{MaybeSend, MaybeSync};
 use crate::options::{QueryOptions, ReadPolicy, SwrEvent};
 use crate::runtime::Runtime;
@@ -116,19 +119,15 @@ impl WeakSwrClient {
 
 /// A direct waiter remains registered across wait-loop pokes and mutation
 /// interruptions. Incarnation fencing makes a late drop harmless after GC.
-struct WaiterGuard {
-    shared: Weak<Shared>,
-    key: QueryKey,
-    incarnation: u64,
+struct WaiterGuard<'a> {
+    shared: &'a Arc<Shared>,
+    token: Option<WaiterToken>,
 }
 
-impl Drop for WaiterGuard {
+impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
-        if let Some(shared) = self.shared.upgrade() {
-            shared.dispatch(Event::WaiterDropped {
-                key: self.key.clone(),
-                incarnation: self.incarnation,
-            });
+        if let Some(token) = self.token.take() {
+            self.shared.dispatch(Event::WaiterDropped(token));
         }
     }
 }
@@ -239,7 +238,7 @@ impl SwrClient {
         E: MaybeSend + MaybeSync + 'static,
     {
         loop {
-            let outcome = self.shared.dispatch(Event::Read {
+            let read = self.shared.dispatch(Read {
                 policy,
                 query: Registration {
                     key: query_key.clone(),
@@ -248,23 +247,20 @@ impl SwrClient {
                     opts: self.shared.defaults.clone(),
                 },
             });
-            let Outcome::Read(read) = outcome else {
-                unreachable!("Read events yield Read outcomes");
-            };
             match read {
                 ReadOutcome::Ready(snapshot) => return ready_result(snapshot),
                 ReadOutcome::NoFetcher => return Err(FetchError::NoFetcher),
                 ReadOutcome::Wait {
                     target,
-                    incarnation,
+                    entry,
+                    waiter,
                     rx,
                 } => {
-                    let _waiter = incarnation.map(|incarnation| WaiterGuard {
-                        shared: Arc::downgrade(&self.shared),
-                        key: query_key.clone(),
-                        incarnation,
-                    });
-                    match self.wait(rx, target, &query_key).await {
+                    let _guard = WaiterGuard {
+                        shared: &self.shared,
+                        token: waiter,
+                    };
+                    match self.wait(rx, target, &entry).await {
                         WaitOutcome::Data(value) => return Ok(downcast_value(value)),
                         WaitOutcome::Error(error) => {
                             return Err(FetchError::Fetch(downcast_value(error)));
@@ -285,13 +281,13 @@ impl SwrClient {
     async fn wait(
         &self,
         mut rx: watch::Receiver<Snapshot>,
-        target: u64,
-        key: &QueryKey,
+        target: Sequence,
+        entry: &EntryId,
     ) -> WaitOutcome {
         loop {
             let poke = {
                 let snapshot = rx.borrow_and_update();
-                if !snapshot.is_optimistic && snapshot.data_seq >= target {
+                if !snapshot.is_optimistic && snapshot.data_seq >= target.get() {
                     // `>=`, not `==`: a newer local write satisfies the wait
                     // just as well.
                     let value = snapshot
@@ -300,7 +296,7 @@ impl SwrClient {
                         .expect("data_seq advanced implies data present");
                     return WaitOutcome::Data(value);
                 }
-                if snapshot.error_seq >= target {
+                if snapshot.error_seq >= target.get() {
                     // A newer attempt's failure is also a complete result not
                     // older than the target. Mutation errors never set
                     // error_seq, so they are never returned here.
@@ -314,7 +310,7 @@ impl SwrClient {
             };
             if poke {
                 // Revalidation deduplicates pokes. Always park before rechecking.
-                self.shared.dispatch(Event::WaitPoke { key: key.clone() });
+                self.shared.dispatch(Event::WaitPoke(entry.clone()));
             }
             if rx.changed().await.is_err() {
                 return WaitOutcome::Closed;
@@ -409,15 +405,12 @@ impl SwrClient {
         T: MaybeSend + MaybeSync + 'static,
         E: MaybeSend + MaybeSync + 'static,
     {
-        let outcome = self.shared.dispatch(Event::Subscribe(Registration {
+        let Subscription { sub_id, rx } = self.shared.dispatch(Subscribe(Registration {
             key: query_key.clone(),
             fetcher,
             compare,
             opts,
         }));
-        let Outcome::Subscribed { sub_id, rx } = outcome else {
-            unreachable!("Subscribe events yield Subscribed outcomes");
-        };
         QueryHandle::new(rx, query_key, sub_id, Arc::downgrade(&self.shared))
     }
 

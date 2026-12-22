@@ -7,25 +7,17 @@ fn gc_generation() {
     let mut m = Machine::new();
     let k = key("a");
     let out = m.mutate_set(&k, 1);
-    assert_eq!(
-        timers(&out.effects, TimerKind::Gc).len(),
-        1,
-        "idle entry schedules GC"
-    );
+    assert_eq!(gc_timers(out.effects).len(), 1, "idle entry schedules GC");
 
-    let (sub, _) = m.subscribe(&k, QueryOptions::default());
+    let sub = m.subscribe(&k, QueryOptions::default()).outcome.sub_id;
     let out = m.unsubscribe(&k, sub);
-    let gc = timers(&out.effects, TimerKind::Gc);
+    let gc = gc_timers(out.effects);
     assert_eq!(gc.len(), 1);
-    let (at, generation) = gc[0];
+    let (at, token) = gc.into_iter().next().unwrap();
     assert_eq!(at, m.now + Duration::from_secs(300), "default gc_time");
 
     m.subscribe(&k, QueryOptions::default());
-    let out = m.handle(Event::TimerFired {
-        key: k.clone(),
-        kind: TimerKind::Gc,
-        generation,
-    });
+    let out = m.handle(Event::TimerFired(token));
     assert!(out.effects.is_empty());
     assert!(
         m.inner.entries.contains_key(&k),
@@ -38,21 +30,15 @@ fn gc_generation() {
 fn gc_deferred_by_inflight() {
     let mut m = Machine::new();
     let k = key("a");
-    let (sub, out) = m.subscribe(&k, QueryOptions::default());
+    let out = m.subscribe(&k, QueryOptions::default());
+    let sub = out.outcome.sub_id;
     assert_eq!(start_fetch_seqs(&out.effects), [1]);
 
     let out = m.unsubscribe(&k, sub);
-    assert!(
-        timers(&out.effects, TimerKind::Gc).is_empty(),
-        "inflight defers GC"
-    );
+    assert!(gc_timers(out.effects).is_empty(), "inflight defers GC");
 
     let out = m.commit_ok(&k, 1, 10);
-    assert_eq!(
-        timers(&out.effects, TimerKind::Gc).len(),
-        1,
-        "GC scheduled after commit"
-    );
+    assert_eq!(gc_timers(out.effects).len(), 1, "GC scheduled after commit");
 }
 
 /// Refresh interval aggregates to the min; the generation fences stale
@@ -70,37 +56,35 @@ fn refresh_lifecycle() {
         ..QueryOptions::default()
     };
 
-    let (sub_a, out) = m.subscribe(&k, five);
-    let rf = timers(&out.effects, TimerKind::Refresh);
+    let out = m.subscribe(&k, five);
+    let sub_a = out.outcome.sub_id;
+    let rf = refresh_timers(out.effects);
     assert_eq!(rf.len(), 1);
     assert_eq!(rf[0].0, m.now + Duration::from_secs(5));
 
-    let (sub_b, out) = m.subscribe(&k, ten);
-    let rf = timers(&out.effects, TimerKind::Refresh);
+    let out = m.subscribe(&k, ten);
+    let sub_b = out.outcome.sub_id;
+    let rf = refresh_timers(out.effects);
     assert_eq!(rf.len(), 1);
     assert_eq!(rf[0].0, m.now + Duration::from_secs(5), "min interval wins");
 
     let out = m.unsubscribe(&k, sub_a);
-    let rf = timers(&out.effects, TimerKind::Refresh);
+    let rf = refresh_timers(out.effects);
     assert_eq!(rf.len(), 1);
     assert_eq!(
         rf[0].0,
         m.now + Duration::from_secs(10),
         "remaining subscriber's interval"
     );
-    let live_gen = rf[0].1;
+    let (_, token) = rf.into_iter().next().unwrap();
 
     let out = m.unsubscribe(&k, sub_b);
     assert!(
-        timers(&out.effects, TimerKind::Refresh).is_empty(),
+        refresh_timers(out.effects).is_empty(),
         "no subscribers, no reschedule"
     );
 
-    let out = m.handle(Event::TimerFired {
-        key: k.clone(),
-        kind: TimerKind::Refresh,
-        generation: live_gen,
-    });
+    let out = m.handle(Event::TimerFired(token));
     assert!(
         out.effects.is_empty(),
         "stale refresh timer fenced by generation"
@@ -142,14 +126,17 @@ fn broadcast_targets() {
         1,
         "only the stale active entry"
     );
-    assert!(m.entry(&ka).inflight.is_none(), "fresh entry untouched");
+    assert!(m.snapshot(&ka).inflight.is_none(), "fresh entry untouched");
     assert!(
-        m.entry(&kb).inflight.is_none(),
+        m.snapshot(&kb).inflight.is_none(),
         "unsubscribed entry untouched"
     );
-    assert!(m.entry(&kc).inflight.is_none(), "mutating entry untouched");
     assert!(
-        m.entry(&kd).inflight.is_some(),
+        m.snapshot(&kc).inflight.is_none(),
+        "mutating entry untouched"
+    );
+    assert!(
+        m.snapshot(&kd).inflight.is_some(),
         "stale active entry refetches"
     );
 }
@@ -214,7 +201,7 @@ fn focus_throttle() {
 fn immutable_options() {
     let mut m = Machine::new();
     let k = key("a");
-    let (_, out) = m.subscribe(&k, QueryOptions::immutable());
+    let out = m.subscribe(&k, QueryOptions::immutable());
     assert_eq!(
         start_fetch_seqs(&out.effects),
         [1],
@@ -223,7 +210,7 @@ fn immutable_options() {
     m.commit_ok(&k, 1, 1);
 
     m.advance(Duration::from_secs(60 * 60 * 24 * 365));
-    let out = m.handle(Event::Read {
+    let out = m.handle(Read {
         policy: ReadPolicy::StaleWhileRevalidate,
         query: Registration {
             key: k.clone(),
@@ -266,41 +253,67 @@ fn cross_incarnation_commit_is_fenced() {
     // the fetch task keeps running detached.
     let out = m.read(&k, ReadPolicy::StaleWhileRevalidate);
     assert_eq!(start_fetch_seqs(&out.effects), [1]);
-    let old_incarnation = m.incarnation(&k);
+    let old_incarnation = m.entry(&k).incarnation;
     let out = m.mutate_set(&k, 7);
     // Entry is quiescent now; GC fires and removes it.
-    let (_, generation) = timers(&out.effects, TimerKind::Gc)[0];
+    let (_, token) = gc_timers(out.effects).pop().unwrap();
     m.advance(Duration::from_secs(301));
-    m.handle(Event::TimerFired {
-        key: k.clone(),
-        kind: TimerKind::Gc,
-        generation,
-    });
+    m.handle(Event::TimerFired(token));
     assert!(!m.inner.entries.contains_key(&k), "entry collected");
 
     // Incarnation B: rebuilt entry restarts its seq space at 1.
     let out = m.read(&k, ReadPolicy::StaleWhileRevalidate);
     assert_eq!(start_fetch_seqs(&out.effects), [1], "seq space restarted");
-    let new_incarnation = m.incarnation(&k);
+    let new_incarnation = m.entry(&k).incarnation;
     assert_ne!(old_incarnation, new_incarnation);
 
     // The old incarnation's flight commits with the aliasing seq: fenced.
     for result in [Ok(val(111)), Err(err("late failure"))] {
         let out = m.handle(Event::Commit {
             flight: Flight {
-                key: k.clone(),
-                incarnation: old_incarnation,
-                seq: 1,
+                entry: EntryId {
+                    key: k.clone(),
+                    incarnation: old_incarnation,
+                },
+                seq: Sequence(1),
             },
             result,
         });
         assert!(out.effects.is_empty(), "cross-incarnation commit dropped");
         assert_eq!(m.data_u32(&k), None, "stale value must not land");
-        assert!(m.entry(&k).error.is_none());
-        assert_eq!(m.entry(&k).inflight, Some(1));
+        assert!(m.snapshot(&k).error.is_none());
+        assert_eq!(m.snapshot(&k).inflight, Some(1));
     }
 
     // The new incarnation's own commit applies normally.
     m.commit_ok(&k, 1, 222);
     assert_eq!(m.data_u32(&k), Some(222));
+}
+
+/// Removing the faster poller can leave an interval but no representable deadline.
+#[test]
+fn overflowing_refresh_deadline_revokes_previous_timer() {
+    let mut m = Machine::new();
+    let k = key("overflow");
+    m.mutate_set(&k, 7);
+    let poll = m.subscribe(
+        &k,
+        QueryOptions {
+            refresh_interval: Some(Duration::from_secs(1)),
+            ..QueryOptions::immutable()
+        },
+    );
+    let slow = m.subscribe(
+        &k,
+        QueryOptions {
+            refresh_interval: Some(Duration::MAX),
+            ..QueryOptions::immutable()
+        },
+    );
+    let (at, token) = refresh_timers(slow.effects).pop().unwrap();
+    let out = m.unsubscribe(&k, poll.outcome.sub_id);
+    assert!(refresh_timers(out.effects).is_empty());
+    m.now = at;
+    assert!(m.handle(Event::TimerFired(token)).effects.is_empty());
+    assert!(m.snapshot(&k).inflight.is_none());
 }

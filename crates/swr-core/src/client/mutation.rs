@@ -4,7 +4,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use super::SwrClient;
-use crate::machine::{Event, MutationResult, MutationToken, Outcome};
+use crate::machine::{BeginMutation, Event, MutationResult, MutationToken};
 use crate::{CacheWrite, ErasedValue, IntoQueryKey, MaybeSend, MaybeSync, MutateOptions, QueryKey};
 
 impl SwrClient {
@@ -71,12 +71,7 @@ impl<'a> MutationGuard<'a> {
         opts: MutateOptions<T>,
     ) -> Self {
         let optimistic = opts.optimistic.map(|data| Arc::new(data) as ErasedValue);
-        let outcome = client
-            .shared
-            .dispatch(Event::MutateBegin { key, optimistic });
-        let Outcome::Mutation(token) = outcome else {
-            unreachable!("MutateBegin events yield Mutation outcomes");
-        };
+        let token = client.shared.dispatch(BeginMutation { key, optimistic });
         Self {
             client,
             token: Some(token),

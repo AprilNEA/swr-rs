@@ -176,3 +176,48 @@ async fn multiplexing_changed_futures_in_one_task() {
     }
     assert_eq!(seen, [1, 2, 3]);
 }
+
+/// A runtime may finish a ready loader inside `spawn`. Its commit then publishes
+/// before the older notification that announced the start of the same flight.
+#[tokio::test(start_paused = true)]
+async fn inline_completion_cannot_be_overwritten_by_start_notification() {
+    use std::task::{Context, Waker};
+
+    use swr_core::{CancellationPolicy, Instant, Runtime, RuntimeFuture};
+
+    struct Eager;
+
+    impl Runtime for Eager {
+        fn now(&self) -> Instant {
+            TestRuntime.now()
+        }
+
+        fn spawn(&self, mut future: RuntimeFuture) {
+            let mut cx = Context::from_waker(Waker::noop());
+            if future.as_mut().poll(&mut cx).is_pending() {
+                TestRuntime.spawn(future);
+            }
+        }
+
+        fn sleep_until(&self, at: Instant) -> RuntimeFuture {
+            TestRuntime.sleep_until(at)
+        }
+    }
+
+    for policy in [
+        CancellationPolicy::KeepRunning,
+        CancellationPolicy::CancelWhenUnused,
+    ] {
+        let client = SwrClient::builder()
+            .cancellation_policy(policy)
+            .build(Arc::new(Eager));
+        let calls = Arc::new(AtomicU32::new(0));
+        let mut handle = client.subscribe("k", counting_fetcher(&calls), QueryOptions::default());
+        assert_eq!(handle.snapshot().data.as_deref(), Some(&1));
+        assert!(!handle.snapshot().is_validating);
+        handle.revalidate();
+        handle.changed().await.expect("refresh published");
+        assert_eq!(handle.snapshot().data.as_deref(), Some(&2));
+        assert!(!handle.snapshot().is_validating);
+    }
+}
