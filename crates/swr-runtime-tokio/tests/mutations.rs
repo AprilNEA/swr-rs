@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use swr_core::{MutateOptions, QueryHandle, QueryOptions, ReadPolicy, SwrClient};
+use swr_core::{
+    MutateOptions, QueryHandle, QueryOptions, ReadPolicy, RevalidateOutcome, SwrClient,
+};
 use swr_runtime_tokio::TokioRuntime;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -190,6 +192,60 @@ async fn already_waiting_read_skips_an_overlay_even_after_a_missed_commit() {
         8
     );
     assert_cache(&h, 8);
+}
+
+#[tokio::test(start_paused = true)]
+async fn manual_refresh_survives_supersession_and_waits_for_the_last_writer() {
+    for local_set in [false, true] {
+        let (c, _) = initialized();
+        let mut h = c.subscribe("k", |_| ready(Ok::<u32, Error>(9)), Default::default());
+        let older = begin(&c, options(None));
+        assert_eq!(h.revalidate(), RevalidateOutcome::Deferred);
+        assert_eq!(
+            c.revalidate::<_, u32, Error>("k"),
+            RevalidateOutcome::Deferred
+        );
+        let newer = begin(&c, options(Some(7)));
+        newer(Ok(Some(8)));
+        if local_set {
+            c.set::<_, u32, Error>("k", 42);
+        }
+        let state = h.snapshot();
+        assert!(state.is_mutating && !state.is_optimistic && !state.is_validating);
+        older(Err("superseded"));
+        assert_cache(&h, if local_set { 42 } else { 8 });
+        assert!(!h.snapshot().is_mutating);
+        assert_eq!(
+            h.revalidator().revalidate(),
+            RevalidateOutcome::AlreadyInFlight
+        );
+        while h.snapshot().is_validating {
+            timeout(Duration::from_secs(1), h.changed())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_cache(&h, 9);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_reader_skips_a_replacement_invalidated_during_the_write() {
+    let (c, h) = initialized();
+    let finish = begin(&c, options(Some(7)));
+    let mut read = pin!(c.fetch("k", |_| ready(Ok::<u32, Error>(9)), ReadPolicy::EnsureFresh));
+    assert!(poll_once(read.as_mut()).is_pending());
+    c.invalidate("k");
+    finish(Ok(Some(8)));
+    assert_cache(&h, 8);
+    assert!(poll_once(read.as_mut()).is_pending());
+    assert_eq!(
+        *timeout(Duration::from_secs(1), read)
+            .await
+            .unwrap()
+            .unwrap(),
+        9
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -31,8 +31,8 @@ use nsh_core::prelude::{
     ReadSignal, Signal, SignalEquals, Stored, effect, signal_with, spawn, stored,
 };
 use swr_core::{
-    MaybeSend, MaybeSync, Observer, QueryHandle, QueryState, Resource, Revalidator, SwrClient,
-    SwrClientBuilder,
+    MaybeSend, MaybeSync, Observer, QueryHandle, QueryState, Resource, RevalidateOutcome,
+    Revalidator, SwrClient, SwrClientBuilder,
 };
 
 mod loader;
@@ -166,10 +166,12 @@ impl<T: MaybeSend + MaybeSync + 'static, E: MaybeSend + MaybeSync + 'static> Que
         self.state.read_only()
     }
 
-    /// Refresh the current key. Does nothing when inactive or disposed.
-    pub fn revalidate(&self) {
-        if let Some(refresh) = self.refresh.try_with(|r| r.clone()).flatten() {
-            refresh.revalidate();
+    /// Refresh the current key. Inactive or disposed queries return
+    /// [`RevalidateOutcome::NoEntry`] without starting a request.
+    pub fn revalidate(&self) -> RevalidateOutcome {
+        match self.refresh.try_with(|r| r.clone()).flatten() {
+            Some(refresh) => refresh.revalidate(),
+            None => RevalidateOutcome::NoEntry,
         }
     }
 }

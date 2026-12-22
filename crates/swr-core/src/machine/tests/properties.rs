@@ -171,10 +171,7 @@ impl Pending {
                 out.effects
             }
             Op::Unsubscribe(p) => m.unsubscribe(k, pick(&mut self.subs, p)?).effects,
-            Op::Revalidate => {
-                m.handle(Event::RevalidateRequested { key: k.clone() })
-                    .effects
-            }
+            Op::Revalidate => m.handle(Revalidate(k.clone())).effects,
             Op::CommitPending { pick: p, ok } => {
                 let flight = pick(&mut self.flights, p)?;
                 m.handle(Event::Commit {

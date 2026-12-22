@@ -9,11 +9,11 @@ use tokio::sync::watch;
 use crate::erased::{ErasedCompare, ErasedFetcher, ErasedValue, downcast_value, erased_eq};
 use crate::error::FetchError;
 use crate::fetcher::{self, Fetcher};
-use crate::handle::QueryHandle;
+use crate::handle::{QueryHandle, RevalidateOutcome};
 use crate::key::{IntoKeyPrefix, IntoQueryKey, QueryKey};
 use crate::machine::{
-    EntryId, Event, Inner, Invalidation, Read, ReadOutcome, Registration, Sequence, Subscribe,
-    Subscription, WaiterToken,
+    EntryId, Event, Inner, Invalidation, Read, ReadOutcome, Registration, Revalidate, Sequence,
+    Subscribe, Subscription, WaiterToken,
 };
 use crate::marker::{MaybeSend, MaybeSync};
 use crate::options::{QueryOptions, ReadPolicy, SwrEvent};
@@ -287,9 +287,12 @@ impl SwrClient {
         loop {
             let poke = {
                 let snapshot = rx.borrow_and_update();
-                if !snapshot.is_optimistic && snapshot.data_seq >= target.get() {
+                if !snapshot.is_optimistic
+                    && !snapshot.invalidated
+                    && snapshot.data_seq >= target.get()
+                {
                     // `>=`, not `==`: a newer local write satisfies the wait
-                    // just as well.
+                    // unless it was invalidated while the write was running.
                     let value = snapshot
                         .data
                         .clone()
@@ -438,23 +441,23 @@ impl SwrClient {
         )));
     }
 
-    /// Request a revalidation for one key (deduplicated against in-flight
-    /// requests).
-    pub fn revalidate<K, T, E>(&self, key: K)
+    /// Refresh an existing key. Concurrent requests share a read; requests
+    /// made during writes coalesce until the last write settles.
+    pub fn revalidate<K, T, E>(&self, key: K) -> RevalidateOutcome
     where
         K: IntoQueryKey<T, E>,
         T: 'static,
         E: 'static,
     {
-        self.revalidate_key(QueryKey::dynamic(key));
+        self.revalidate_key(QueryKey::dynamic(key))
     }
 
     /// [`revalidate`](SwrClient::revalidate) for an already-built
     /// [`QueryKey`] — for adapters and callers that only hold the
     /// erased key. Safe without type parameters: revalidation never touches
     /// typed values.
-    pub fn revalidate_key(&self, key: QueryKey) {
-        self.shared.dispatch(Event::RevalidateRequested { key });
+    pub fn revalidate_key(&self, key: QueryKey) -> RevalidateOutcome {
+        self.shared.dispatch(Revalidate(key))
     }
 
     /// Feed an environment event (browser focus, connectivity, ...) from the

@@ -79,6 +79,7 @@ impl EntryCore {
         Snapshot {
             data: self.content.displayed().cloned(),
             is_optimistic: self.content.optimistic.is_some(),
+            invalidated: self.is_invalidated(),
             error,
             data_seq: self
                 .content

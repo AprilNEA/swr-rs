@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use gpui::TestAppContext;
-use swr_core::{FetchError, QueryOptions, ReadPolicy, SwrClient};
+use swr_core::{FetchError, QueryOptions, ReadPolicy, RevalidateOutcome, SwrClient};
 use swr_gpui::{GpuiRuntime, Query};
 
 fn counting_fetcher(
@@ -120,7 +120,7 @@ async fn query_bridges_changes_into_entity_state(cx: &mut TestAppContext) {
     cx.update(|cx| assert_eq!(query.read(cx).data.as_deref(), Some(&42)));
 
     // revalidate() works from the erased key.
-    query.revalidate();
+    assert_eq!(query.revalidate(), RevalidateOutcome::Started);
     cx.run_until_parked();
     cx.update(|cx| assert_eq!(query.read(cx).data.as_deref(), Some(&2)));
 }
@@ -159,7 +159,7 @@ async fn compatibility_constructor_uses_the_handles_client(cx: &mut TestAppConte
     cx.run_until_parked();
     cx.update(|cx| assert_eq!(query.read(cx).data.as_deref(), Some(&42)));
 
-    query.revalidate();
+    assert_eq!(query.revalidate(), RevalidateOutcome::Started);
     cx.run_until_parked();
     assert_eq!(original_calls.load(Ordering::SeqCst), 2);
     assert_eq!(other_calls.load(Ordering::SeqCst), 1);

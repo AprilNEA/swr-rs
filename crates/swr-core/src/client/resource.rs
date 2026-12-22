@@ -11,7 +11,7 @@ use crate::fetcher;
 use crate::machine::{Event, Invalidation, MutationResult};
 use crate::{
     CacheWrite, FetchError, IntoSegments, MaybeSend, MaybeSync, MutateOptions, Observer,
-    QueryHandle, QueryKey, QueryOptions, QueryState, ReadPolicy,
+    QueryHandle, QueryKey, QueryOptions, QueryState, ReadPolicy, RevalidateOutcome,
 };
 
 /// One family of cache entries, with fixed value and read-error types.
@@ -182,6 +182,12 @@ impl<Q: Resource> Binding<'_, Q> {
 }
 
 impl<Q: RemoteResource> Binding<'_, Q> {
+    /// Refresh using the registered loader. Unlike [`Self::fetch`] or
+    /// [`Self::subscribe`], this does not create an entry or install a loader.
+    pub fn revalidate(&self) -> RevalidateOutcome {
+        self.client.revalidate_key(self.key.clone())
+    }
+
     /// Read using this resource's loader and the requested freshness policy.
     ///
     /// # Errors

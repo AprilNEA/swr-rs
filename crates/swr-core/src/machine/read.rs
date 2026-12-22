@@ -1,17 +1,14 @@
 //! Read policies, consumer registration, and in-flight request arbitration.
 
+use std::time::Duration;
+
+use super::activity::Intent;
 use super::{
     Activity, EntryCore, Flight, Inner, ReadOutcome, Registration, Subscription, SubscriptionId,
     Transition, WaiterToken,
 };
 use crate::erased::{ErasedCompare, ErasedFetcher, ErasedValue};
-use crate::{CancellationPolicy, QueryKey, ReadPolicy, Snapshot};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Revalidation {
-    Manual,
-    Waiter,
-}
+use crate::{CancellationPolicy, QueryKey, ReadPolicy, RevalidateOutcome, Snapshot};
 
 impl EntryCore {
     fn register(&mut self, fetcher: Option<ErasedFetcher>, compare: Option<ErasedCompare>) {
@@ -23,21 +20,46 @@ impl EntryCore {
         }
     }
 
-    /// A manual request without subscribers conveys background intent;
-    /// a waiting reader asking for another attempt does not.
-    pub(super) fn revalidate(
-        &mut self,
-        key: &QueryKey,
-        source: Revalidation,
-        ctx: &mut Transition,
-    ) {
+    /// Unlike a waiter poke, an explicit refresh survives the write gate.
+    pub(super) fn revalidate(&mut self, key: &QueryKey, ctx: &mut Transition) -> RevalidateOutcome {
         if self.fetcher.is_none() {
-            return;
+            return RevalidateOutcome::NoFetcher;
         }
         ctx.mark_touched(key);
-        self.start_fetch(key, ctx);
-        if source == Revalidation::Manual && !self.is_active() {
-            self.retain_in_background();
+        let intent = if self.is_active() {
+            Intent::Consumer
+        } else {
+            Intent::Background
+        };
+        if let Activity::Mutating(batch) = &mut self.activity {
+            batch.defer_manual(intent);
+            return RevalidateOutcome::Deferred;
+        }
+        if self.start_fetch(key, intent, ctx).is_some() {
+            RevalidateOutcome::Started
+        } else {
+            RevalidateOutcome::AlreadyInFlight
+        }
+    }
+
+    /// A subscription or an immediate stale hit has no waiter to retry it.
+    /// Seeing an overlay alone does not make the underlying value stale.
+    fn refresh_stale(
+        &mut self,
+        key: &QueryKey,
+        stale_time: Duration,
+        intent: Intent,
+        ctx: &mut Transition,
+    ) {
+        if self.is_mutating() && !self.committed_stale(stale_time, ctx.now) {
+            return;
+        }
+        if let Activity::Mutating(batch) = &mut self.activity {
+            if self.fetcher.is_some() {
+                batch.defer_read(intent);
+            }
+        } else {
+            self.start_fetch(key, intent, ctx);
         }
     }
 
@@ -59,7 +81,7 @@ impl EntryCore {
             self.seq.successor()
         } else {
             // Join the current flight or start one at the next sequence.
-            self.start_fetch(key, ctx);
+            self.start_fetch(key, Intent::Consumer, ctx);
             self.seq
         };
         ReadOutcome::Wait {
@@ -106,11 +128,8 @@ impl Inner {
         if e.content.displayed().is_some() && (!stale || policy == ReadPolicy::StaleWhileRevalidate)
         {
             if stale {
-                e.start_fetch(&key, ctx);
-            }
-            if policy == ReadPolicy::StaleWhileRevalidate {
-                // Returning immediately can also promote a subscriber-owned flight.
-                e.retain_in_background();
+                // A fresh hit has no refresh demand and must not adopt a poll.
+                e.refresh_stale(&key, opts.stale_time, Intent::Background, ctx);
             }
             return ReadOutcome::Ready(e.snapshot_now());
         }
@@ -133,12 +152,12 @@ impl Inner {
         ctx.mark_touched(&key);
         e.register(fetcher, compare);
         e.opts.last_touch_gc_time = Some(opts.gc_time);
-        let stale = e.is_stale(opts.stale_time, ctx.now);
+        let stale_time = opts.stale_time;
         e.opts.subs.insert(sub_id, opts);
         e.gc_gen.advance();
         ctx.mark_refresh_changed(&key);
-        if stale {
-            e.start_fetch(&key, ctx);
+        if e.is_stale(stale_time, ctx.now) {
+            e.refresh_stale(&key, stale_time, Intent::Consumer, ctx);
         }
         Subscription {
             sub_id,
@@ -174,13 +193,22 @@ impl Inner {
         if e.inflight() != Some(flight.seq) {
             return;
         }
+        // Starting a request does not make an invalidated value fresh.
+        let still_invalid = result.is_err() && e.is_invalidated();
         match result {
             Ok(value) => e
                 .content
                 .commit(value, flight.seq, ctx.now, e.compare.as_ref()),
             Err(error) => e.content.fail_fetch(error, flight.seq),
         }
-        e.replace_activity(Activity::Idle, ctx);
+        e.replace_activity(
+            if still_invalid {
+                Activity::Invalidated
+            } else {
+                Activity::Idle
+            },
+            ctx,
+        );
         let key = &flight.entry.key;
         ctx.mark_touched(key);
         ctx.mark_notify(key);

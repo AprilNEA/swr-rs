@@ -54,23 +54,49 @@ resource also starts a separate entry.
 | `user.fetch(policy).await` | Get one `Arc<String>` or a read error using the resource's loader. |
 | `user.observe(opts)` | Watch without supplying a loader or gaining a manual refresh method. An existing loader can still refresh automatically. |
 | `user.subscribe(opts)` | Register the loader and get a handle with `snapshot()`, `changed()`, and `revalidate()`. |
+| `user.revalidate()` | Request a refresh using the loader already registered for this key. |
 
-Only `RemoteResource` provides `fetch` and `subscribe`. Keep the client and
+Only `RemoteResource` provides `fetch`, `subscribe`, and `revalidate`. Keep the client and
 the observer or handle alive while watching. Updates may coalesce, so read the
 latest snapshot after `changed().await` instead of counting notifications.
 `is_loading` means the first request has no data to show. `is_validating` also
 covers background refreshes with data still available.
+
+`QueryState::is_optimistic` tells you whether `data` is an unconfirmed overlay.
+`is_mutating` stays true until *all* writes settle, even if the winning write
+has already committed. A write without an overlay sets only `is_mutating`.
+Conversely, a non-populating `SwrClient::mutate` can leave an overlay visible
+after the write ends. `updated_at` always refers to committed data.
 
 `CacheOnly` never starts a request, but a hit can register the first loader
 and extend the entry's lifetime. Use `peek()` for a side-effect-free read.
 `QueryOptions::stale_time` controls freshness, not request deduplication.
 Explicit refreshes and interval ticks can run inside that window.
 
-**Waiting for a refresh:** `EnsureFresh` is not a way to join every running
-refresh. If you invalidate a recently written value and start a
-background refresh, a subsequent `EnsureFresh` can still return the previous
-value within its freshness window. To see the outcome, use a subscription,
-wait while `snapshot().is_validating` is true, then inspect `data` and `error`.
+`EnsureFresh` can return a fresh committed value during a poll or manual
+refresh. An explicit invalidation overrides that window: even if the value
+was just written, `EnsureFresh` joins the replacement read. An interrupted
+or failed read does not clear the invalidation.
+
+## Request a refresh
+
+`revalidate()` on a remote binding, handle, `Revalidator`, or client returns
+a `RevalidateOutcome` immediately, as do `client.revalidate_key(...)` and the
+GPUI and NSH query adapters. This reports scheduling, not network success.
+
+| Outcome | Meaning |
+| --- | --- |
+| `Started` | A new read was scheduled. |
+| `AlreadyInFlight` | An existing read covers the request. |
+| `Deferred` | Writes are pending. Repeated requests coalesce into one read after the last write, even across `set` or `Replace`. |
+| `NoFetcher` | The entry has no loader. Register one with `subscribe` or `fetch`. |
+| `NoEntry` | The entry is missing or was collected, or an NSH query is inactive. Refresh does not create entries. |
+| `ClientGone` | The weak refresh capability outlived its client. |
+
+Use a wildcard arm when matching this non-exhaustive enum. To see the result,
+follow `changed()` while `is_mutating` or `is_validating` is true, then check
+`data` and `error`. In callbacks that return `()`, use a semicolon to discard
+the decision: `move || { handle.revalidate(); }`.
 
 ## Cancel unused reads
 
@@ -94,7 +120,8 @@ not publish a fetch error or erase the previous value. The next subscription
 can load again.
 
 A stale hit that returns immediately asks for a **background** refresh: it
-must not cancel itself on return. Explicit refreshes of idle keys and writes
+must not cancel itself on return. A **fresh** hit does not keep an unrelated
+poll alive after the last consumer leaves. Explicit refreshes of idle keys and writes
 also have a lifecycle independent of a view. To keep a prefetch that waits
 for a result alive, keep awaiting it.
 
@@ -139,3 +166,8 @@ finishes last. An async write starts on its first poll. A later `set` also
 supersedes a pending edit. Superseded commands still return their results to
 their callers, but cannot commit or roll back the cache. Refresh waits for
 all outstanding writes to finish.
+
+If a write interrupts a first load or refresh, failure, cancellation, or
+`KeepCommitted` restarts the read for remaining subscribers. `Replace` or
+`set` can satisfy that read locally. An invalidation received **after** the
+winning write began still requires a refresh even if it returns `Replace`.

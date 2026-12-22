@@ -143,7 +143,9 @@ fn Expiring() -> impl IntoElement {
             },
         ))
         .child(action("dispose", move || live.set(false)))
-        .child(action("again", move || state.revalidate()))
+        .child(action("again", move || {
+            state.revalidate();
+        }))
         .child(text(move || {
             let failure = state.state().get().and_then(|s| s.error);
             format!("closed {failure:?}")

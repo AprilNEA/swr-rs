@@ -45,8 +45,8 @@ use std::sync::Arc;
 
 use gpui::{App, AppContext as _, BackgroundExecutor, Entity, Task};
 use swr_core::{
-    Instant, MaybeSend, MaybeSync, QueryHandle, QueryKey, QueryState, Revalidator, Runtime,
-    RuntimeFuture, SwrClient,
+    Instant, MaybeSend, MaybeSync, QueryHandle, QueryKey, QueryState, RevalidateOutcome,
+    Revalidator, Runtime, RuntimeFuture, SwrClient,
 };
 
 /// [`Runtime`] backed by GPUI's [`BackgroundExecutor`].
@@ -166,8 +166,8 @@ where
     }
 
     /// Request a revalidation (deduplicated against in-flight requests).
-    pub fn revalidate(&self) {
-        self.revalidator.revalidate();
+    pub fn revalidate(&self) -> RevalidateOutcome {
+        self.revalidator.revalidate()
     }
 
     /// The observed key.

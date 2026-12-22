@@ -61,6 +61,9 @@ async fn mutate_optimistic_rollback_end_to_end() {
     let client = client();
     let noop = |_key: &'static str| std::future::ready(Ok::<u32, String>(99));
     client.set::<_, u32, String>("k", 1);
+    let handle = client.subscribe("k", noop, Default::default());
+    assert!(!handle.snapshot().is_optimistic);
+    assert!(!handle.snapshot().is_mutating);
 
     let (release, gate) = tokio::sync::oneshot::channel::<()>();
     let mutate_task = tokio::spawn({
@@ -85,6 +88,10 @@ async fn mutate_optimistic_rollback_end_to_end() {
     });
     tokio::time::sleep(Duration::from_millis(10)).await;
 
+    let state = handle.snapshot();
+    assert!(state.is_optimistic);
+    assert!(state.is_mutating);
+    assert!(!state.is_validating);
     let optimistic = client
         .fetch("k", noop, ReadPolicy::CacheOnly)
         .await
@@ -98,6 +105,9 @@ async fn mutate_optimistic_rollback_end_to_end() {
     let result = mutate_task.await.expect("mutate task not cancelled");
     assert_eq!(result.expect_err("mutation failed").as_str(), "boom");
 
+    let state = handle.snapshot();
+    assert!(!state.is_optimistic);
+    assert!(!state.is_mutating);
     let rolled_back = client
         .fetch("k", noop, ReadPolicy::CacheOnly)
         .await
@@ -139,6 +149,7 @@ async fn cancelled_mutation_releases_the_entry() {
     let client = client();
     let calls = Arc::new(AtomicU32::new(0));
     client.set::<_, u32, String>("k", 1);
+    let handle = client.subscribe("k", counting_fetcher(&calls), Default::default());
 
     let mutate_task = tokio::spawn({
         let client = client.clone();
@@ -158,8 +169,12 @@ async fn cancelled_mutation_releases_the_entry() {
         }
     });
     tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(handle.snapshot().is_optimistic);
+    assert!(handle.snapshot().is_mutating);
     mutate_task.abort();
     let _ = mutate_task.await;
+    assert!(!handle.snapshot().is_optimistic);
+    assert!(!handle.snapshot().is_mutating);
 
     let value = client
         .fetch("k", counting_fetcher(&calls), ReadPolicy::EnsureFresh)
@@ -167,4 +182,62 @@ async fn cancelled_mutation_releases_the_entry() {
         .expect("entry not wedged by the cancelled mutation");
     // The optimistic write rolled back and EnsureFresh revalidated normally.
     assert_eq!(*value, 1);
+}
+
+/// Mutation activity and the displayed optimistic overlay are independent.
+#[tokio::test(start_paused = true)]
+async fn mutation_query_state_tracks_activity_and_retained_overlay() {
+    for (optimistic, populate) in [(None, true), (Some(5), true), (Some(5), false)] {
+        let client = client();
+        let noop = |_key: &'static str| std::future::ready(Ok::<u32, String>(99));
+        client.set::<_, u32, String>("k", 1);
+        let handle = client.subscribe("k", noop, Default::default());
+        let (release, gate) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .mutate::<_, u32, String, _>(
+                        "k",
+                        MutateOptions {
+                            optimistic,
+                            populate,
+                            revalidate: false,
+                            ..MutateOptions::default()
+                        },
+                        async move {
+                            gate.await.expect("gate released");
+                            Ok(Some(10))
+                        },
+                    )
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let active = handle.snapshot();
+        assert!(active.is_mutating);
+        assert_eq!(active.is_optimistic, optimistic.is_some());
+        assert!(!active.is_loading);
+        assert!(!active.is_validating);
+        assert_eq!(active.data.as_deref(), Some(&optimistic.unwrap_or(1)));
+
+        release.send(()).expect("mutation still waiting");
+        task.await
+            .expect("task not cancelled")
+            .expect("mutation succeeds");
+        let finished = handle.snapshot();
+        assert!(!finished.is_mutating);
+        assert_eq!(finished.is_optimistic, !populate);
+        assert_eq!(
+            finished.data.as_deref(),
+            Some(&if populate { 10 } else { 5 })
+        );
+
+        client.set::<_, u32, String>("k", 20);
+        let committed = handle.snapshot();
+        assert!(!committed.is_optimistic);
+        assert!(!committed.is_mutating);
+        assert_eq!(committed.data.as_deref(), Some(&20));
+    }
 }

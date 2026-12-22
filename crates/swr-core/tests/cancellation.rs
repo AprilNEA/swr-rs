@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use swr_core::{
-    CancellationPolicy, Fetcher, IntoSegments, MutateOptions, QueryOptions, ReadPolicy,
+    CacheWrite, CancellationPolicy, Fetcher, IntoSegments, MutateOptions, QueryOptions, ReadPolicy,
     RemoteResource, Resource, Retry, RetryPolicy, SwrClient,
 };
 use tokio::sync::oneshot;
@@ -173,6 +173,38 @@ async fn direct_cancellation_before_start_and_unpolled_caller() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn fresh_swr_hit_does_not_keep_a_subscribers_poll_alive() {
+    let client = client(CancellationPolicy::CancelWhenUnused);
+    let loader = Loader::new(&client);
+    let binding = client.resource(Typed(loader.clone()));
+    binding.set(5);
+    let gate = loader.gate();
+    let handle = binding.subscribe(QueryOptions {
+        refresh_interval: Some(Duration::from_millis(100)),
+        ..options()
+    });
+    settle().await;
+    assert_eq!(loader.starts(), 0);
+    tokio::time::advance(Duration::from_millis(110)).await;
+    settle().await;
+    assert_eq!(loader.starts(), 1);
+    assert_eq!(
+        *binding
+            .fetch(ReadPolicy::StaleWhileRevalidate)
+            .await
+            .unwrap(),
+        5
+    );
+    drop(handle);
+    settle().await;
+    assert_eq!(loader.drops(), 1);
+    assert!(gate.send(Ok(99)).is_err());
+    let state = binding.peek().unwrap();
+    assert!(!state.is_validating);
+    assert_eq!(state.data.as_deref(), Some(&5));
+}
+
+#[tokio::test(start_paused = true)]
 async fn stale_immediate_refresh_retains_background_intent_even_when_joined() {
     for joined in [false, true] {
         let client = client(CancellationPolicy::CancelWhenUnused);
@@ -197,6 +229,36 @@ async fn stale_immediate_refresh_retains_background_intent_even_when_joined() {
             Some(&5)
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_hit_during_a_write_keeps_the_invalidated_replacement_refresh_alive() {
+    let client = client(CancellationPolicy::CancelWhenUnused);
+    let loader = Loader::new(&client);
+    let binding = client.resource(Typed(loader.clone()));
+    binding.set(5);
+    let gate = loader.gate();
+    binding
+        .mutate(None, async {
+            binding.invalidate();
+            assert_eq!(
+                *binding
+                    .fetch(ReadPolicy::StaleWhileRevalidate)
+                    .await
+                    .unwrap(),
+                5
+            );
+            assert!(!binding.peek().unwrap().is_validating);
+            Ok::<_, ()>(((), CacheWrite::Replace(8)))
+        })
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(loader.starts(), 1);
+    assert_eq!(binding.peek().unwrap().data.as_deref(), Some(&8));
+    gate.send(Ok(9)).unwrap();
+    settle().await;
+    assert_eq!(binding.peek().unwrap().data.as_deref(), Some(&9));
 }
 
 #[tokio::test(start_paused = true)]

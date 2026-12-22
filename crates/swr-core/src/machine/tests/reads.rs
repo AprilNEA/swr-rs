@@ -126,7 +126,7 @@ fn structural_sharing_keeps_the_arc_on_equal_commits() {
     let first_at = m.snapshot(&k).updated_at;
 
     m.advance(Duration::from_secs(1));
-    let out = m.handle(Event::RevalidateRequested { key: k.clone() });
+    let out = m.handle(Revalidate(k.clone()));
     assert_eq!(start_fetch_seqs(&out.effects), [2]);
     let out = m.commit_ok(&k, 2, 5); // equal content
     assert_eq!(notify_count(&out.effects), 1, "equal commits still notify");
@@ -140,7 +140,7 @@ fn structural_sharing_keeps_the_arc_on_equal_commits() {
     assert_ne!(e.updated_at, first_at, "freshness renewed regardless");
 
     // (c) an unequal commit replaces the value as usual.
-    m.handle(Event::RevalidateRequested { key: k.clone() });
+    m.handle(Revalidate(k.clone()));
     m.commit_ok(&k, 3, 6);
     let e = m.snapshot(&k);
     assert!(!Arc::ptr_eq(&first, e.data.as_ref().expect("data")));
@@ -164,7 +164,7 @@ fn no_comparator_replaces_the_arc() {
     m.commit_ok(&k, 1, 5);
     let first = m.snapshot(&k).data.expect("data");
 
-    m.handle(Event::RevalidateRequested { key: k.clone() });
+    m.handle(Revalidate(k.clone()));
     m.commit_ok(&k, 2, 5); // equal content, no comparator
     let e = m.snapshot(&k);
     assert!(
@@ -196,11 +196,11 @@ fn observer_only_subscription() {
     assert_eq!(m.data_u32(&k), Some(7));
 
     // Revalidation requests on a fetcher-less entry are inert.
-    let out = m.handle(Event::RevalidateRequested { key: k.clone() });
+    let out = m.handle(Revalidate(k.clone()));
     assert!(out.effects.is_empty());
 
     // A read that supplies a fetcher makes revalidation live.
     m.read(&k, ReadPolicy::CacheOnly);
-    let out = m.handle(Event::RevalidateRequested { key: k.clone() });
+    let out = m.handle(Revalidate(k.clone()));
     assert_eq!(start_fetch_seqs(&out.effects).len(), 1);
 }

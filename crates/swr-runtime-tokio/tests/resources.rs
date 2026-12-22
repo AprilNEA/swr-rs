@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use swr_core::{
     CacheWrite, IntoQueryKey, IntoSegments, QueryKey, QueryOptions, ReadPolicy, RemoteResource,
-    Resource, SwrClient,
+    Resource, RevalidateOutcome, SwrClient,
 };
 use swr_runtime_tokio::TokioRuntime;
 
@@ -269,17 +269,24 @@ async fn refresh_capability_is_weak_and_bound_to_the_originating_client() {
     let weak = c.downgrade();
     let refresh = {
         let user = c.resource(User(1, 7));
+        assert_eq!(user.revalidate(), RevalidateOutcome::NoEntry);
+        assert!(user.peek().is_none());
         user.set("local".into());
+        assert_eq!(user.revalidate(), RevalidateOutcome::NoFetcher);
         let handle = user.subscribe(QueryOptions::default());
         let refresh = handle.revalidator();
         assert_eq!(refresh.key(), handle.key());
         refresh
     };
     other.resource(User(1, 7)).set("other".into());
-    refresh.revalidate();
+    assert_eq!(refresh.revalidate(), RevalidateOutcome::Started);
+    assert_eq!(
+        c.resource(User(1, 7)).revalidate(),
+        RevalidateOutcome::AlreadyInFlight
+    );
     assert!(c.resource(User(1, 7)).peek().unwrap().is_validating);
     assert!(!other.resource(User(1, 7)).peek().unwrap().is_validating);
     drop(c);
     assert!(weak.upgrade().is_none());
-    refresh.revalidate();
+    assert_eq!(refresh.revalidate(), RevalidateOutcome::ClientGone);
 }

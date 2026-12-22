@@ -11,7 +11,7 @@ use std::sync::{
 use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
-use swr_core::{IntoSegments, QueryHandle, Resource, SwrClient};
+use swr_core::{IntoSegments, QueryHandle, Resource, RevalidateOutcome, SwrClient};
 use swr_nsh::{Client, Query, client, observe};
 use tokio::sync::Notify;
 
@@ -64,8 +64,8 @@ fn Inbox() -> impl IntoElement {
         .child(text(move || format!("{} / {}", describe(a), describe(b))))
         .child(action("finish", move || permit.notify_one()))
         .child(action("refresh", move || {
-            a.revalidate();
-            b.revalidate();
+            assert_eq!(a.revalidate(), RevalidateOutcome::Started);
+            assert_eq!(b.revalidate(), RevalidateOutcome::AlreadyInFlight);
         }))
 }
 
@@ -131,7 +131,9 @@ fn Accounts() -> impl IntoElement {
             c.set::<_, u32, ()>("beta", 2);
             c.set::<_, u32, ()>("alpha", 99);
         }))
-        .child(action("refresh", move || current.revalidate()))
+        .child(action("refresh", move || {
+            current.revalidate();
+        }))
 }
 
 #[test]
@@ -180,7 +182,7 @@ fn Detail() -> impl IntoElement {
         .child(action("hide", move || visible.set(false)))
         .child(action("check", move || {
             let q = saved.get().unwrap();
-            q.revalidate();
+            assert_eq!(q.revalidate(), RevalidateOutcome::NoEntry);
             let c = cache.get().unwrap();
             let disposed = q.state().try_get().is_none();
             result.set(format!(

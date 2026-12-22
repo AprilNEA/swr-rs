@@ -30,12 +30,11 @@ use activity::Activity;
 use content::Content;
 pub(crate) use event::{
     BeginMutation, Command, Effect, Event, HandleOutput, Read, ReadOutcome, Registration,
-    Subscribe, Subscription, WaiterToken,
+    Revalidate, Subscribe, Subscription, WaiterToken,
 };
 use event::{Flight, TimerKind, TimerToken};
 pub(crate) use identity::{EntryId, Sequence, SnapshotVersion, SubscriptionId};
 use identity::{GcGeneration, Incarnation, RefreshGeneration};
-use read::Revalidation;
 pub(crate) use write::{Invalidation, MutationResult, MutationToken};
 
 /// Option aggregation across active subscribers plus the latest read.
@@ -156,8 +155,11 @@ impl EntryCore {
     /// stale_time` overflows, e.g. `QueryOptions::immutable()`) means the
     /// entry never goes stale by time.
     fn is_stale(&self, stale_time: Duration, now: Instant) -> bool {
-        self.content.optimistic.is_some()
-            || self.is_invalidated()
+        self.content.optimistic.is_some() || self.committed_stale(stale_time, now)
+    }
+
+    fn committed_stale(&self, stale_time: Duration, now: Instant) -> bool {
+        self.is_invalidated()
             || self.content.updated_at().is_none_or(|t| {
                 t.checked_add(stale_time)
                     .is_some_and(|deadline| now >= deadline)
@@ -304,7 +306,7 @@ impl Inner {
         key: &QueryKey,
     ) -> Option<tokio::sync::oneshot::Sender<()>> {
         match self.entries.remove(key)?.activity {
-            Activity::Fetching(activity::InFlight::Cancellable { signal, .. }) => Some(signal),
+            Activity::Fetching(flight) => flight.signal,
             _ => None,
         }
     }

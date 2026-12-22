@@ -143,7 +143,9 @@ pub fn App() -> impl IntoElement {
                                     None => format!("{name} {data}"),
                                 }
                             }))
-                            .child(action(name, move || query.revalidate()))
+                            .child(action(name, move || {
+                                query.revalidate();
+                            }))
                     })
                 };
                 view()

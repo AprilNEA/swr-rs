@@ -51,7 +51,7 @@ fn Inbox() -> impl IntoElement {
                 (None, None) => "Loading inbox…".to_owned(),
             },
         }))
-        .child(view().on_press(move || unread.revalidate()).child(text("Refresh")))
+        .child(view().on_press(move || { unread.revalidate(); }).child(text("Refresh")))
 }
 ```
 

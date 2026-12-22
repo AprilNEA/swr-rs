@@ -234,7 +234,7 @@ fn immutable_options() {
     });
     assert!(start_fetch_seqs(&out.effects).is_empty(), "online ignored");
 
-    let out = m.handle(Event::RevalidateRequested { key: k.clone() });
+    let out = m.handle(Revalidate(k.clone()));
     assert_eq!(
         start_fetch_seqs(&out.effects).len(),
         1,

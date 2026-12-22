@@ -8,11 +8,31 @@ use tokio::sync::watch;
 use crate::client::Shared;
 use crate::error::Closed;
 use crate::key::QueryKey;
-use crate::machine::{Event, SubscriptionId};
+use crate::machine::{Event, Revalidate, SubscriptionId};
 use crate::marker::{MaybeSend, MaybeSync};
 use crate::snapshot::{QueryState, Snapshot};
 
 type Invariant<T> = PhantomData<fn(T) -> T>;
+
+/// Scheduling decision for a manual refresh, not the loader's eventual result.
+/// Observe the query for the new data or error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RevalidateOutcome {
+    /// A new request was scheduled.
+    Started,
+    /// A request is already running for this key.
+    AlreadyInFlight,
+    /// One refresh will run after all outstanding writes settle. Repeated
+    /// requests coalesce, even across a new write or local `set`.
+    Deferred,
+    /// The entry exists, but has no registered loader.
+    NoFetcher,
+    /// There is no current entry, for example after garbage collection.
+    NoEntry,
+    /// The weak refresh capability outlived the client.
+    ClientGone,
+}
 
 /// A long-lived subscription to one key. Dropping the handle unsubscribes.
 ///
@@ -88,9 +108,9 @@ where
         self.rx.changed().await.map_err(|_| Closed)
     }
 
-    /// Request a revalidation (deduplicated against in-flight requests).
-    pub fn revalidate(&self) {
-        self.revalidator.revalidate();
+    /// Request a refresh, sharing a running read or deferring behind writes.
+    pub fn revalidate(&self) -> RevalidateOutcome {
+        self.revalidator.revalidate()
     }
 
     /// A clonable refresh capability bound to this handle's client and key.
@@ -119,13 +139,12 @@ pub struct Revalidator {
 }
 
 impl Revalidator {
-    /// Request a revalidation (deduplicated against in-flight requests).
-    pub fn revalidate(&self) {
-        if let Some(shared) = self.shared.upgrade() {
-            shared.dispatch(Event::RevalidateRequested {
-                key: self.key.clone(),
-            });
-        }
+    /// Request a refresh without keeping the client alive or creating an entry.
+    pub fn revalidate(&self) -> RevalidateOutcome {
+        let Some(shared) = self.shared.upgrade() else {
+            return RevalidateOutcome::ClientGone;
+        };
+        shared.dispatch(Revalidate(self.key.clone()))
     }
 
     /// The query key targeted by this refresh capability.

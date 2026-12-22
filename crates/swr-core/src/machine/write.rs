@@ -4,6 +4,7 @@
 use std::any::TypeId;
 use std::num::NonZeroUsize;
 
+use super::activity::Intent;
 use super::{Activity, Content, EntryCore, EntryId, Inner, Sequence, Transition};
 use crate::erased::ErasedValue;
 use crate::{CacheWrite, Instant, QueryKey, Segment};
@@ -33,12 +34,16 @@ pub(crate) enum Invalidation {
     Prefix(Vec<Segment>),
 }
 
-/// Only the last writer to start may populate or request a refresh. Earlier
-/// writers still count towards the gate until their tickets are consumed.
+/// Only the last writer to start controls population and its own revalidation
+/// policy. Read demand belongs to the whole batch, not to a writer's ticket.
 pub(super) struct MutationBatch {
     pub(super) active: NonZeroUsize,
     revalidate: bool,
     invalidation: Option<Mark>,
+    /// An authoritative write can satisfy an interrupted or blocked read.
+    read: Option<Intent>,
+    /// An explicit refresh requested during the batch must still run.
+    manual: Option<Intent>,
 }
 
 /// Relative to the latest writer. Population clears a prior invalidation,
@@ -50,6 +55,50 @@ enum Mark {
 }
 
 impl MutationBatch {
+    fn begin(entry: &EntryCore) -> Self {
+        let (active, read, manual) = match &entry.activity {
+            Activity::Mutating(batch) => (
+                batch
+                    .active
+                    .checked_add(1)
+                    .expect("too many live mutations"),
+                batch.read,
+                batch.manual,
+            ),
+            Activity::Fetching(flight) => (NonZeroUsize::MIN, Some(flight.intent), None),
+            Activity::Idle | Activity::Invalidated => (NonZeroUsize::MIN, None, None),
+        };
+        Self {
+            active,
+            revalidate: false,
+            invalidation: entry.is_invalidated().then_some(Mark::BeforeWrite),
+            read,
+            manual,
+        }
+    }
+
+    pub(super) fn defer_read(&mut self, intent: Intent) {
+        self.read = self.read.max(Some(intent));
+    }
+
+    pub(super) fn defer_manual(&mut self, intent: Intent) {
+        self.manual = self.manual.max(Some(intent));
+    }
+
+    /// Waiters can retry on notification. Do not resurrect a subscriber's
+    /// read after unmount, or downgrade a coalesced background request.
+    fn next_read(&self, subscribed: bool) -> Option<Intent> {
+        let requested = self.revalidate || self.manual.is_some();
+        let demand = self.read.max(self.manual);
+        if demand == Some(Intent::Background) || (requested && !subscribed) {
+            Some(Intent::Background)
+        } else if subscribed && (requested || demand.is_some() || self.invalidation.is_some()) {
+            Some(Intent::Consumer)
+        } else {
+            None
+        }
+    }
+
     fn apply(
         &mut self,
         result: MutationResult,
@@ -59,7 +108,10 @@ impl MutationBatch {
     ) {
         match result {
             MutationResult::Write(CacheWrite::Replace(value)) => {
-                if self.invalidation == Some(Mark::BeforeWrite) {
+                // A replacement older than the invalidation cannot satisfy
+                // a stale reader, even when there are no subscribers left.
+                if self.invalidation != Some(Mark::DuringWrite) {
+                    self.read = None;
                     self.invalidation = None;
                 }
                 content.commit(value, seq.advance(), now, None);
@@ -87,12 +139,14 @@ impl EntryCore {
         match &self.activity {
             Activity::Invalidated => true,
             Activity::Mutating(batch) => batch.invalidation.is_some(),
-            Activity::Idle | Activity::Fetching(_) => false,
+            Activity::Fetching(flight) => flight.invalidated,
+            Activity::Idle => false,
         }
     }
 
     fn invalidate(&mut self, key: &QueryKey, ctx: &mut Transition) {
         ctx.mark_touched(key);
+        ctx.mark_notify(key);
         if let Activity::Mutating(batch) = &mut self.activity {
             batch.invalidation = Some(Mark::DuringWrite);
             return;
@@ -102,9 +156,8 @@ impl EntryCore {
         }
         self.replace_activity(Activity::Invalidated, ctx);
         if self.is_active() {
-            self.start_fetch(key, ctx);
+            self.start_fetch(key, Intent::Consumer, ctx);
         }
-        ctx.mark_notify(key);
     }
 }
 
@@ -116,11 +169,12 @@ impl Inner {
         ctx: &mut Transition,
     ) {
         let e = self.entry_or_create(key);
-        // A local set revokes all tickets and pending decisions, but must not
-        // open the gate until every outstanding writer has returned.
+        // A local set satisfies earlier reads and revokes writer decisions,
+        // but neither opens the gate nor cancels an explicit refresh.
         if let Activity::Mutating(batch) = &mut e.activity {
             batch.invalidation = None;
             batch.revalidate = false;
+            batch.read = None;
         } else {
             e.replace_activity(Activity::Idle, ctx);
         }
@@ -136,18 +190,7 @@ impl Inner {
         ctx: &mut Transition,
     ) -> MutationToken {
         let e = self.entry_or_create(&key);
-        let active = match &e.activity {
-            Activity::Mutating(batch) => batch
-                .active
-                .checked_add(1)
-                .expect("too many live mutations"),
-            _ => NonZeroUsize::MIN,
-        };
-        let batch = MutationBatch {
-            active,
-            revalidate: false,
-            invalidation: e.is_invalidated().then_some(Mark::BeforeWrite),
-        };
+        let batch = MutationBatch::begin(e);
         e.replace_activity(Activity::Mutating(batch), ctx);
         e.content.optimistic = optimistic;
         ctx.mark_touched(&key);
@@ -172,6 +215,7 @@ impl Inner {
         let Some(e) = self.current_entry(&entry) else {
             return;
         };
+        let subscribed = e.is_active();
         let Activity::Mutating(batch) = &mut e.activity else {
             return;
         };
@@ -184,17 +228,14 @@ impl Inner {
         if let Some(remaining) = NonZeroUsize::new(batch.active.get() - 1) {
             batch.active = remaining;
         } else {
-            let requested = batch.revalidate;
+            let next = batch.next_read(subscribed);
             e.activity = if batch.invalidation.is_some() {
                 Activity::Invalidated
             } else {
                 Activity::Idle
             };
-            if requested || (e.is_invalidated() && e.is_active()) {
-                e.start_fetch(&entry.key, ctx);
-                if requested && !e.is_active() {
-                    e.retain_in_background();
-                }
+            if let Some(intent) = next {
+                e.start_fetch(&entry.key, intent, ctx);
             }
         }
         ctx.mark_touched(&entry.key);

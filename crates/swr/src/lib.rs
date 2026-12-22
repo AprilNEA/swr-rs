@@ -59,8 +59,8 @@ pub use swr_core::{
     Binding, BoxedFuture, CacheWrite, CancellationPolicy, Closed, ErasedValue, FetchError, Fetcher,
     Instant, IntoKeyPrefix, IntoQueryKey, IntoSegment, IntoSegments, MaybeSend, MaybeSync,
     MutateOptions, Observer, QueryHandle, QueryKey, QueryOptions, QueryState, ReadPolicy,
-    RemoteResource, Resource, Retry, RetryPolicy, Revalidator, Runtime, RuntimeFuture, Segment,
-    Snapshot, SwrClient, SwrClientBuilder, SwrEvent, WeakSwrClient,
+    RemoteResource, Resource, Retry, RetryPolicy, RevalidateOutcome, Revalidator, Runtime,
+    RuntimeFuture, Segment, Snapshot, SwrClient, SwrClientBuilder, SwrEvent, WeakSwrClient,
 };
 
 #[cfg(all(feature = "tokio", not(target_arch = "wasm32")))]

@@ -1,5 +1,6 @@
 //! Environment-triggered revalidation, unused reads, and timer generations.
 
+use super::activity::Intent;
 use super::{Effect, Inner, TimerKind, TimerToken, Transition};
 use crate::SwrEvent;
 
@@ -21,7 +22,7 @@ impl Inner {
                 continue;
             }
             if !e.is_stale(e.opts.min_stale_time(default_stale), now)
-                || e.start_fetch(key, ctx).is_none()
+                || e.start_fetch(key, Intent::Consumer, ctx).is_none()
             {
                 continue;
             }
@@ -49,7 +50,7 @@ impl Inner {
                     return;
                 }
                 // A busy entry or one without a loader only re-arms the timer.
-                if e.start_fetch(key, ctx).is_some() {
+                if e.start_fetch(key, Intent::Consumer, ctx).is_some() {
                     ctx.mark_touched(key);
                 }
                 ctx.mark_refresh_changed(key);

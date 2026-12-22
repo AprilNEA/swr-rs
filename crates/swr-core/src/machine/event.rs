@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use tokio::sync::{oneshot, watch};
 
+use super::activity::Intent;
 use super::{
     EntryId, GcGeneration, Inner, Invalidation, MutationResult, MutationToken, RefreshGeneration,
-    Revalidation, Sequence, SubscriptionId, Transition,
+    Sequence, SubscriptionId, Transition,
 };
 use crate::erased::{ErasedCompare, ErasedFetcher, ErasedValue};
-use crate::{Instant, QueryKey, QueryOptions, ReadPolicy, Snapshot, SwrEvent};
+use crate::{Instant, QueryKey, QueryOptions, ReadPolicy, RevalidateOutcome, Snapshot, SwrEvent};
 
 /// Each input has one result type, but shares the same transition boundary.
 pub(crate) trait Command {
@@ -76,6 +77,20 @@ impl Command for Subscribe {
     }
 }
 
+/// Explicit refresh has a scheduling result; a waiter poke never does.
+pub(crate) struct Revalidate(pub QueryKey);
+
+impl Command for Revalidate {
+    type Output = RevalidateOutcome;
+
+    fn apply(self, inner: &mut Inner, ctx: &mut Transition) -> Self::Output {
+        match inner.entries.get_mut(&self.0) {
+            Some(entry) => entry.revalidate(&self.0, ctx),
+            None => RevalidateOutcome::NoEntry,
+        }
+    }
+}
+
 pub(crate) struct BeginMutation {
     pub key: QueryKey,
     pub optimistic: Option<ErasedValue>,
@@ -116,9 +131,6 @@ pub(crate) enum Event {
     WaiterDropped(WaiterToken),
     /// Request another flight without adding background intent.
     WaitPoke(EntryId),
-    RevalidateRequested {
-        key: QueryKey,
-    },
     Commit {
         flight: Flight,
         result: Result<ErasedValue, ErasedValue>,
@@ -154,12 +166,9 @@ impl Command for Event {
             }
             Self::WaitPoke(entry) => {
                 if let Some(e) = inner.current_entry(&entry) {
-                    e.revalidate(&entry.key, Revalidation::Waiter, ctx);
-                }
-            }
-            Self::RevalidateRequested { key } => {
-                if let Some(e) = inner.entries.get_mut(&key) {
-                    e.revalidate(&key, Revalidation::Manual, ctx);
+                    if e.start_fetch(&entry.key, Intent::Consumer, ctx).is_some() {
+                        ctx.mark_touched(&entry.key);
+                    }
                 }
             }
             Self::Commit { flight, result } => inner.on_commit(&flight, result, ctx),

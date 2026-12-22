@@ -57,7 +57,7 @@ pub use client::{
 pub use erased::{BoxedFuture, ErasedValue};
 pub use error::{Closed, FetchError};
 pub use fetcher::Fetcher;
-pub use handle::{Observer, QueryHandle, Revalidator};
+pub use handle::{Observer, QueryHandle, RevalidateOutcome, Revalidator};
 pub use key::{IntoKeyPrefix, IntoQueryKey, IntoSegment, IntoSegments, QueryKey, Segment};
 pub use marker::{MaybeSend, MaybeSync};
 pub use options::{CacheWrite, MutateOptions, QueryOptions, ReadPolicy, SwrEvent};

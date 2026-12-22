@@ -19,6 +19,67 @@ fn mutate_interrupts_inflight() {
     assert!(e.inflight.is_none());
 }
 
+/// The original ticket is obsolete, but the subscription still needs data.
+#[test]
+fn interrupted_load_recovers_unless_the_winner_supplies_fresh_data() {
+    for initial in [None, Some(5)] {
+        for result in [
+            MutationResult::Failed {
+                error: None,
+                rollback: true,
+            },
+            MutationResult::Write(CacheWrite::KeepCommitted),
+            MutationResult::Write(CacheWrite::Invalidate),
+            MutationResult::Write(CacheWrite::Replace(val(8))),
+        ] {
+            let mut m = Machine::new();
+            let k = key("interrupted");
+            if let Some(value) = initial {
+                m.mutate_set(&k, value);
+                m.handle(Event::Invalidate(Invalidation::Exact(k.clone())));
+            }
+            m.subscribe(&k, QueryOptions::immutable());
+            let old = m.snapshot(&k).inflight.unwrap();
+            let token = m.mutate_begin(&k, Some(7));
+            let replaced = matches!(result, MutationResult::Write(CacheWrite::Replace(_)));
+            let out = m.handle(Event::MutateEnd {
+                token,
+                result,
+                revalidate: false,
+            });
+            assert_eq!(notify_count(&out.effects), 1);
+            let loads = start_fetch_seqs(&out.effects);
+            if replaced {
+                assert!(loads.is_empty());
+                assert_eq!(m.data_u32(&k), Some(8));
+            } else {
+                assert_eq!(loads.len(), 1);
+                assert_eq!(m.data_u32(&k), initial);
+                assert_eq!(wait_target(&m.read(&k, ReadPolicy::EnsureFresh)), loads[0]);
+                m.commit_ok(&k, loads[0], 99);
+                assert_eq!(m.data_u32(&k), Some(99));
+            }
+            assert!(m.commit_ok(&k, old, 77).effects.is_empty());
+            assert!(!m.entry(&k).is_invalidated());
+        }
+    }
+}
+
+#[test]
+fn failed_refresh_does_not_make_invalidated_data_fresh_again() {
+    let mut m = Machine::new();
+    let k = key("retry");
+    m.mutate_set(&k, 5);
+    m.subscribe(&k, QueryOptions::immutable());
+    m.handle(Event::Invalidate(Invalidation::Exact(k.clone())));
+    let flight = m.snapshot(&k).inflight.unwrap();
+    m.commit_err(&k, flight, "offline");
+    assert_eq!(m.data_u32(&k), Some(5));
+    assert!(m.snapshot(&k).error.is_some());
+    let retry = m.read(&k, ReadPolicy::EnsureFresh);
+    assert_eq!(start_fetch_seqs(&retry.effects), [wait_target(&retry)]);
+}
+
 /// Invalidate discards the flight and refetches; the old response is
 /// dropped, the new one lands.
 #[test]
@@ -174,7 +235,10 @@ fn prefix_invalidation_across_types() {
 
     let ea = m.entry(&ka);
     assert!(ea.inflight().is_some(), "active entry refetching");
-    assert!(!ea.is_invalidated(), "refetch converges the invalidation");
+    assert!(
+        ea.is_invalidated(),
+        "starting a read does not establish freshness"
+    );
     let eb = m.entry(&kb);
     assert!(eb.is_invalidated(), "idle entry stays marked");
     assert!(eb.inflight().is_none());
@@ -231,8 +295,7 @@ fn set_revokes_queued_revalidation_without_releasing_old_writers() {
     });
     m.mutate_set(&k, 3);
     assert!(m.snapshot(&k).is_mutating);
-    let out = m.handle(Event::RevalidateRequested { key: k.clone() });
-    assert_eq!(start_fetch_seqs(&out.effects), []);
+    assert!(m.snapshot(&k).inflight.is_none());
     let out = m.handle(Event::MutateEnd {
         token: older,
         result: MutationResult::Failed {

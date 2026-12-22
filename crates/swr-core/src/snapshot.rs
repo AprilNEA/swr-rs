@@ -35,6 +35,8 @@ pub struct Snapshot {
     /// stale `Notify` overtaking a newer one across batches (see the notify
     /// version guard in the client shell).
     pub(crate) version: SnapshotVersion,
+    /// An explicit invalidation has not yet been satisfied by a fresh commit.
+    pub(crate) invalidated: bool,
 }
 
 impl Snapshot {
@@ -49,6 +51,7 @@ impl Snapshot {
             is_mutating: false,
             updated_at: None,
             version: SnapshotVersion::default(),
+            invalidated: false,
         }
     }
 
@@ -77,6 +80,7 @@ impl fmt::Debug for Snapshot {
             .field("is_mutating", &self.is_mutating)
             .field("updated_at", &self.updated_at)
             .field("version", &self.version)
+            .field("invalidated", &self.invalidated)
             .finish()
     }
 }
@@ -91,6 +95,15 @@ pub struct QueryState<T, E> {
     pub is_loading: bool,
     /// Any request in flight (first load or background refresh).
     pub is_validating: bool,
+    /// Whether the displayed data is an unconfirmed optimistic value.
+    ///
+    /// This can remain true after a mutation finishes without populating the
+    /// cache; it is independent of [`Self::is_mutating`].
+    pub is_optimistic: bool,
+    /// Whether an async mutation is in progress, with or without optimistic data.
+    ///
+    /// This is independent of read activity reported by [`Self::is_validating`].
+    pub is_mutating: bool,
     /// Instant of the last authoritative write to `data`.
     pub updated_at: Option<Instant>,
 }
@@ -104,6 +117,8 @@ where
         Self {
             is_loading: snapshot.is_loading(),
             is_validating: snapshot.is_validating(),
+            is_optimistic: snapshot.is_optimistic,
+            is_mutating: snapshot.is_mutating,
             updated_at: snapshot.updated_at,
             data: snapshot.data.map(downcast_value::<T>),
             error: snapshot.error.map(downcast_value::<E>),
@@ -119,6 +134,8 @@ impl<T, E> Clone for QueryState<T, E> {
             error: self.error.clone(),
             is_loading: self.is_loading,
             is_validating: self.is_validating,
+            is_optimistic: self.is_optimistic,
+            is_mutating: self.is_mutating,
             updated_at: self.updated_at,
         }
     }
@@ -132,7 +149,33 @@ impl<T, E> fmt::Debug for QueryState<T, E> {
             .field("has_error", &self.error.is_some())
             .field("is_loading", &self.is_loading)
             .field("is_validating", &self.is_validating)
+            .field("is_optimistic", &self.is_optimistic)
+            .field("is_mutating", &self.is_mutating)
             .field("updated_at", &self.updated_at)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_state_preserves_flags_without_value_trait_bounds() {
+        struct Value;
+        struct Error;
+
+        let state = QueryState::<Value, Error>::from_snapshot(Snapshot {
+            data: Some(Arc::new(Value)),
+            is_optimistic: true,
+            is_mutating: true,
+            ..Snapshot::empty()
+        });
+        let cloned = state.clone();
+        assert!(cloned.is_optimistic);
+        assert!(cloned.is_mutating);
+        let debug = format!("{cloned:?}");
+        assert!(debug.contains("is_optimistic: true"));
+        assert!(debug.contains("is_mutating: true"));
     }
 }
