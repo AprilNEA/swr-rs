@@ -42,19 +42,40 @@ impl Drop for FlightGuard {
     }
 }
 
-// A lost shared GC task would otherwise prevent all later idle deadlines
-// from scheduling a wake. Normal cancellation and completion disarm this guard.
+// Arm before spawn, even if the executor never polls this task. Only an
+// unexpected drop leaves a timer to recover on the next command.
 struct TimerGuard {
     shared: Weak<Shared>,
     token: Option<TimerToken>,
 }
 
 impl TimerGuard {
-    fn finish(mut self, fired: bool) {
-        if let (true, Some(token)) = (fired, self.token.take()) {
-            if let Some(shared) = self.shared.upgrade() {
-                shared.dispatch(Event::TimerFired(token));
+    fn resume_gc(&mut self) -> Option<(crate::Instant, oneshot::Receiver<()>)> {
+        let token @ TimerToken::Gc(_) = self.token.as_mut()? else {
+            return None;
+        };
+        self.shared.upgrade()?.inner.lock().resume_gc(token)
+    }
+
+    async fn run(
+        mut self,
+        runtime: Arc<dyn crate::Runtime>,
+        mut at: crate::Instant,
+        mut cancel: oneshot::Receiver<()>,
+    ) {
+        loop {
+            let sleep = async { runtime.sleep_until(at).await };
+            if cancellable(sleep, Some(cancel)).await.is_some() {
+                if let (Some(token), Some(shared)) = (self.token.take(), self.shared.upgrade()) {
+                    shared.dispatch(Event::TimerFired(token));
+                }
+                return;
             }
+            let Some(next) = self.resume_gc() else {
+                self.token = None;
+                return;
+            };
+            (at, cancel) = next;
         }
     }
 }
@@ -171,11 +192,8 @@ impl Shared {
                     shared: Arc::downgrade(self),
                     token: Some(token),
                 };
-                let runtime = Arc::clone(&self.runtime);
-                self.runtime.spawn(Box::pin(async move {
-                    let sleep = async { runtime.sleep_until(at).await };
-                    guard.finish(cancellable(sleep, Some(cancel)).await.is_some());
-                }));
+                self.runtime
+                    .spawn(Box::pin(guard.run(Arc::clone(&self.runtime), at, cancel)));
             }
         }
     }

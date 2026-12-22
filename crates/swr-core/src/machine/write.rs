@@ -2,6 +2,7 @@
 //! value; the optimistic overlay is for display only, never a rollback source.
 
 use std::any::TypeId;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::NonZeroUsize;
 
 use super::activity::Intent;
@@ -44,6 +45,19 @@ pub(crate) enum Invalidation {
     Exact(QueryKey),
     Family(TypeId),
     Prefix(Vec<Segment>),
+}
+
+/// Reject obvious misses without following the key's segment allocation.
+/// This tag is never an identity: collisions still require `matches_prefix`.
+#[derive(Default, PartialEq, Eq)]
+pub(super) struct PrefixHint(u16);
+
+impl PrefixHint {
+    pub(super) fn of(first: &Segment) -> Self {
+        let mut hash = DefaultHasher::new();
+        first.hash(&mut hash);
+        Self(hash.finish() as u16)
+    }
 }
 
 /// Only the last writer to start controls population and its own revalidation
@@ -192,7 +206,8 @@ impl Inner {
         value: ErasedValue,
         ctx: &mut Transition,
     ) {
-        let e = self.entry_or_create(key);
+        let default_gc = self.defaults.gc_time;
+        let (e, idle) = self.entry_or_create(key);
         // A local set satisfies earlier reads and revokes writer decisions,
         // but neither opens the gate nor cancels an explicit refresh.
         if let Activity::Mutating(batch) = &mut e.activity {
@@ -203,8 +218,15 @@ impl Inner {
             e.replace_activity(Activity::Idle, ctx);
         }
         e.content.commit(value, e.seq.advance(), ctx, false);
-        ctx.mark_touched(key);
-        ctx.mark_notify(key);
+        // No further entry changes or fetches on this path. Keep the watch
+        // snapshot current even without listeners, but defer to eviction when
+        // a capacity limit could remove the entry in this same transition.
+        e.after_touch(key, default_gc, idle, ctx);
+        if idle.bounded() {
+            ctx.mark_notify(key);
+        } else {
+            e.notify(ctx);
+        }
     }
 
     pub(super) fn on_mutate_begin(
@@ -213,7 +235,7 @@ impl Inner {
         optimistic: Option<ErasedValue>,
         ctx: &mut Transition,
     ) -> MutationToken {
-        let e = self.entry_or_create(&key);
+        let (e, _) = self.entry_or_create(&key);
         let batch = MutationBatch::begin(e);
         e.replace_activity(Activity::Mutating(batch), ctx);
         e.content.set_overlay(optimistic, ctx);
@@ -277,16 +299,28 @@ impl Inner {
                     entry.invalidate(&key, ctx);
                 }
             }
-            Invalidation::Family(id) => self.invalidate_matching(|key| key.belongs_to(id), ctx),
+            Invalidation::Family(id) => self.invalidate_matching(|key, _| key.belongs_to(id), ctx),
             Invalidation::Prefix(prefix) => {
-                self.invalidate_matching(|key| key.matches_prefix(&prefix), ctx);
+                let hint = prefix.first().map(PrefixHint::of);
+                self.invalidate_matching(
+                    |key, entry| {
+                        hint.as_ref().is_none_or(|tag| {
+                            *tag == entry.prefix_hint && key.matches_prefix(&prefix)
+                        })
+                    },
+                    ctx,
+                );
             }
         }
     }
 
-    fn invalidate_matching(&mut self, matches: impl Fn(&QueryKey) -> bool, ctx: &mut Transition) {
+    fn invalidate_matching(
+        &mut self,
+        matches: impl Fn(&QueryKey, &EntryCore) -> bool,
+        ctx: &mut Transition,
+    ) {
         for (key, entry) in &mut self.entries {
-            if matches(key) {
+            if matches(key, entry) {
                 entry.invalidate(key, ctx);
             }
         }

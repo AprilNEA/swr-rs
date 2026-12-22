@@ -135,8 +135,7 @@ impl Inner {
             e.after_touch(&key, self.defaults.gc_time, &mut self.idle, ctx);
             return ReadOutcome::Ready(e.snapshot_now());
         }
-        let bounded = self.idle.bounded();
-        let e = self.entry_or_create(&key);
+        let (e, idle) = self.entry_or_create(&key);
         e.register(fetcher, compare, ctx);
         e.opts.last_touch_gc_time = Some(opts.gc_time);
         ctx.mark_touched(&key);
@@ -151,7 +150,7 @@ impl Inner {
             }
             return ReadOutcome::Ready(e.snapshot_now());
         }
-        e.wait_for_result(&key, bounded, ctx)
+        e.wait_for_result(&key, idle.bounded(), ctx)
     }
 
     pub(super) fn on_subscribe(
@@ -167,7 +166,7 @@ impl Inner {
         } = query;
         let sub_id = self.next_sub_id.advance();
         self.subscribers += 1;
-        let e = self.entry_or_create(&key);
+        let (e, _) = self.entry_or_create(&key);
         ctx.mark_touched(&key);
         e.register(fetcher, compare, ctx);
         e.opts.last_touch_gc_time = Some(opts.gc_time);

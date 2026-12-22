@@ -167,10 +167,6 @@ pub(super) async fn idle(n: u64, shared_gc: bool) {
     let [queued, _] = meter.usage();
     if shared_gc {
         assert!(
-            n >= 100,
-            "candidate GC assertion requires at least 100 keys"
-        );
-        assert!(
             queued.total <= 2,
             "{n} co-resident idle keys spawned {} tasks before yielding",
             queued.total
@@ -208,6 +204,109 @@ pub(super) async fn idle(n: u64, shared_gc: bool) {
         "idle_result keys={n} queued_tasks={} resident_tasks={} resident_timers={} retained_keys=0 retained_payloads=0",
         queued.total, tasks.live, timers.live
     );
+    meter.report();
+    let weak = client.downgrade();
+    drop(client);
+    assert!(weak.upgrade().is_none());
+}
+
+pub(super) async fn shared_gc_deadlines(n: u64) {
+    let meter = Arc::new(Meter::default());
+    let client = meter.client();
+    let payload = Arc::new(());
+    let mut deadlines = Vec::with_capacity((2 * n + 2) as usize);
+    let origin = tokio::time::Instant::now();
+    let insert = |key, deadline| {
+        let options = swr_core::QueryOptions {
+            gc_time: deadline,
+            ..client.default_options().clone()
+        };
+        let handle = client.observe::<_, Arc<()>, ()>(("deadline", key), options);
+        client.set::<_, _, ()>(("deadline", key), payload.clone());
+        drop(handle);
+    };
+    // Long controls also exercise mixed deadlines when SWR_KEYS is only one.
+    for (key, millis) in [(2 * n, 180), (2 * n + 1, 200)] {
+        let deadline = Duration::from_millis(millis);
+        insert(key, deadline);
+        deadlines.push((key, deadline));
+    }
+    // Every insertion advances the earliest deadline, without polling GC.
+    // Sub-millisecond offsets stay distinct even at the SWR_KEYS upper bound.
+    for i in 0..n {
+        let deadline = Duration::from_millis(120) + Duration::from_nanos(n - i);
+        insert(i, deadline);
+        deadlines.push((i, deadline));
+    }
+    let [queued, timers] = meter.usage();
+    assert!(
+        queued.total == 1 && queued.peak == 1 && timers.total == 0,
+        "descending deadlines spawned {} tasks before yielding (peak={}, timers={})",
+        queued.total,
+        queued.peak,
+        timers.total
+    );
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    let [sleeping, timers] = meter.usage();
+    assert_eq!(tokio::time::Instant::now(), origin);
+    assert_eq!(sleeping.live, 1, "GC must remain resident while sleeping");
+    assert_eq!(timers.live, 1, "GC must have entered sleep");
+    // Interrupt the resident sleep with another synchronous burst. Interleave
+    // earlier and later bands; only the earlier band moves the minimum.
+    for i in 0..n {
+        let millis = if i % 2 == 0 { 40 } else { 80 };
+        let deadline = Duration::from_millis(millis) + Duration::from_nanos(n - i);
+        insert(n + i, deadline);
+        deadlines.push((n + i, deadline));
+    }
+    let [rescheduled, _] = meter.usage();
+    println!(
+        "mixed_deadlines keys={} queued={} extra_spawns_while_asleep={}",
+        deadlines.len(),
+        queued.total,
+        rescheduled.total - sleeping.total,
+    );
+    assert_eq!(rescheduled.total, sleeping.total, "reuse the sleeping task");
+    assert_eq!(Arc::strong_count(&payload), deadlines.len() + 1);
+    // Check both sides of every deadline band. The offsets are below 1 ms;
+    // allow Tokio's millisecond timer resolution, not a long drain timeout.
+    // A fixed number of full scans is O(n), not one full scan per deadline.
+    for millis in [39, 42, 79, 82, 119, 122, 179, 182, 199, 202] {
+        let elapsed = Duration::from_millis(millis);
+        tokio::time::advance(origin + elapsed - tokio::time::Instant::now()).await;
+        let expected = deadlines.iter().filter(|(_, at)| *at > elapsed).count();
+        // A large band takes several GC batches. Bound the wait without
+        // advancing the clock or assuming a fixed executor poll budget.
+        for _ in 0..n.max(64) {
+            tokio::task::yield_now().await;
+            if Arc::strong_count(&payload) == expected + 1 {
+                break;
+            }
+        }
+        assert_eq!(tokio::time::Instant::now(), origin + elapsed);
+        let mut retained = 0;
+        for &(key, deadline) in &deadlines {
+            let present = client.peek::<_, Arc<()>, ()>(("deadline", key)).is_some();
+            assert_eq!(
+                present,
+                deadline > elapsed,
+                "key {key}, deadline={deadline:?}, elapsed={elapsed:?}"
+            );
+            retained += usize::from(present);
+        }
+        assert_eq!(expected, retained);
+        assert_eq!(Arc::strong_count(&payload), retained + 1);
+        let [tasks, timers] = meter.usage();
+        assert!(tasks.peak <= 2 && timers.peak <= 2);
+    }
+    let [tasks, timers] = meter.usage();
+    assert_eq!(
+        tasks.live, 0,
+        "GC task must finish without dropping the client"
+    );
+    assert_eq!(timers.live, 0, "GC timers must drain naturally");
     meter.report();
     let weak = client.downgrade();
     drop(client);

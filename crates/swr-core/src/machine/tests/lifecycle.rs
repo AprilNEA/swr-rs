@@ -39,9 +39,17 @@ fn shorter_then_unbounded_gc_revokes_both_pending_wakes() {
         ),
     };
     let short = Duration::from_secs(5);
-    let (early, second) = gc_timers(m.handle(touch(short)).effects).pop().unwrap();
+    assert!(gc_timers(m.handle(touch(short)).effects).is_empty());
+    let mut second = first.clone();
+    let (early, mut cancel) = m.inner.resume_gc(&mut second).unwrap();
     assert_eq!(early, m.now + short);
     assert!(gc_timers(m.handle(touch(Duration::MAX)).effects).is_empty());
+    assert!(
+        cancel
+            .try_recv()
+            .is_err_and(|e| e == tokio::sync::oneshot::error::TryRecvError::Closed)
+    );
+    assert!(m.inner.resume_gc(&mut second).is_none());
     // Even a callback that beat cancellation cannot collect the entry.
     for (at, token) in [(early, second), (late, first)] {
         m.now = at;
@@ -455,6 +463,7 @@ fn refresh_changes_recompute_from_the_anchor_not_subscription_time() {
     );
     let (at, due) = refresh_timers(fast.effects).pop().unwrap();
     assert_eq!(at, anchor + Duration::from_secs(5));
+    assert!(m.inner.abandon_timer(&old).is_none());
     assert!(m.handle(Event::TimerFired(old)).effects.is_empty());
     let out = m.handle(Event::TimerFired(due));
     assert_eq!(start_fetch_seqs(&out.effects).len(), 1);

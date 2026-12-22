@@ -221,7 +221,11 @@ impl Pending {
             }
             Op::Broadcast(ev) => m.handle(Event::Broadcast { ev }).effects,
             Op::FireTimer(p) => {
-                let (at, token) = pick(&mut self.timers, p)?;
+                let (mut at, mut token) = pick(&mut self.timers, p)?;
+                if let Some((earlier, _)) = m.inner.resume_gc(&mut token) {
+                    assert!(earlier < at);
+                    at = earlier;
+                }
                 m.now = m.now.max(at);
                 m.handle(Event::TimerFired(token)).effects
             }

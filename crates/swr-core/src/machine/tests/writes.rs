@@ -244,6 +244,56 @@ fn prefix_invalidation_across_types() {
     assert!(eb.inflight().is_none());
 }
 
+#[test]
+fn prefix_hint_never_substitutes_for_structural_matching() {
+    let segments = [
+        Segment::Str("日本".into()),
+        Segment::Str("日本語".into()),
+        Segment::Bytes("日本".as_bytes().into()),
+        Segment::I64(1),
+        Segment::U64(1),
+        Segment::Bool(true),
+    ];
+    let mut paths = vec![Vec::new()];
+    for first in segments {
+        paths.push(vec![first.clone()]);
+        paths.push(vec![first.clone(), Segment::U64(1)]);
+        paths.push(vec![first, Segment::U64(2)]);
+    }
+    for prefix in &paths {
+        let mut m = Machine::new();
+        for path in &paths {
+            let k = QueryKey::new::<u32, String>(path.clone());
+            m.mutate_set(&k, 1);
+            if let Some(first) = prefix.first() {
+                // Simulate a collision, including for an empty key.
+                if !path.starts_with(prefix) {
+                    m.inner.entries.get_mut(&k).unwrap().prefix_hint = write::PrefixHint::of(first);
+                }
+            }
+        }
+        m.handle(Event::Invalidate(Invalidation::Prefix(prefix.clone())));
+        for (k, entry) in &m.inner.entries {
+            assert_eq!(entry.is_invalidated(), k.segments().starts_with(prefix));
+        }
+    }
+}
+
+#[test]
+fn set_only_publishes_a_snapshot_if_the_entry_survives_capacity() {
+    for limit in [None, Some(0), Some(1)] {
+        let mut m = Machine::new();
+        m.inner.idle = IdleQueue::new(limit);
+        let k = key("set");
+        let out = m.mutate_set(&k, 7);
+        assert_eq!(notify_count(&out.effects), usize::from(limit != Some(0)));
+        assert_eq!(m.inner.peek(&k).is_some(), limit != Some(0));
+        let _watch = m.subscribe(&k, QueryOptions::immutable());
+        assert_eq!(notify_count(&m.mutate_set(&k, 8).effects), 1);
+        assert_eq!(m.data_u32(&k), Some(8));
+    }
+}
+
 /// A mark superseded by a newer writer is different from one made during it.
 /// The older writer, exiting last, must honor the winner's decision.
 #[test]

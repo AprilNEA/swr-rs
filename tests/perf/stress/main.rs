@@ -39,7 +39,11 @@ fn idle_reclamation() {
 #[test]
 #[ignore = "candidate-only shared GC contract; run explicitly, not on 0.3.1"]
 fn candidate_shared_gc() {
-    paused().block_on(capacity::idle(size("SWR_KEYS", 2_000, 500_000), true));
+    paused().block_on(async {
+        let n = size("SWR_KEYS", 2_000, 500_000);
+        capacity::shared_gc_deadlines(n).await;
+        capacity::idle(n, true).await;
+    });
 }
 
 #[test]

@@ -4,7 +4,7 @@
 //! shell in [`crate::client`] runs loaders, publishes snapshots, and schedules
 //! timers outside the lock. User equality runs outside the lock, then a commit rechecks its ticket.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -125,6 +125,7 @@ struct EntryCore {
     /// Distinguishes this entry from earlier entries under the same key.
     /// After GC, a late response may have the same sequence as a new flight.
     incarnation: Incarnation,
+    prefix_hint: write::PrefixHint,
     content: Content,
     activity: Activity,
     seq: Sequence,
@@ -154,10 +155,19 @@ struct EntryCore {
 }
 
 impl EntryCore {
-    fn new(incarnation: Incarnation, cancellation_policy: CancellationPolicy) -> Self {
+    fn new(
+        key: &QueryKey,
+        incarnation: Incarnation,
+        cancellation_policy: CancellationPolicy,
+    ) -> Self {
         let (tx, _) = watch::channel(Snapshot::empty());
         Self {
             incarnation,
+            prefix_hint: key
+                .segments()
+                .first()
+                .map(write::PrefixHint::of)
+                .unwrap_or_default(),
             content: Content::default(),
             activity: Activity::Idle,
             seq: Sequence::default(),
@@ -204,6 +214,14 @@ impl EntryCore {
 
     fn is_quiescent(&self) -> bool {
         !self.has_consumers() && self.is_idle()
+    }
+
+    fn notify(&mut self, ctx: &mut Transition) {
+        self.snap_version.advance();
+        ctx.effects.push(Effect::Notify {
+            tx: Arc::clone(&self.tx),
+            snapshot: self.snapshot_now(),
+        });
     }
 }
 
@@ -287,6 +305,8 @@ impl Transition {
 /// The state machine. One instance behind the client's single lock.
 pub(crate) struct Inner {
     idle: IdleQueue,
+    // Only populated if the executor discards an armed polling task.
+    lost_refresh: VecDeque<(EntryId, RefreshGeneration)>,
     reads: ReadCounts,
     subscribers: usize,
     entries: HashMap<QueryKey, EntryCore>,
@@ -310,6 +330,7 @@ impl Inner {
     ) -> Self {
         Self {
             idle: IdleQueue::new(max_idle_entries),
+            lost_refresh: VecDeque::new(),
             reads: ReadCounts::default(),
             subscribers: 0,
             entries: HashMap::new(),
@@ -357,10 +378,15 @@ impl Inner {
     }
 
     /// Fetch-or-create with a fresh incarnation on insert.
-    fn entry_or_create(&mut self, key: &QueryKey) -> &mut EntryCore {
-        self.entries.entry(key.clone()).or_insert_with(|| {
-            EntryCore::new(self.next_incarnation.advance(), self.cancellation_policy)
-        })
+    fn entry_or_create(&mut self, key: &QueryKey) -> (&mut EntryCore, &mut IdleQueue) {
+        let entry = self.entries.entry(key.clone()).or_insert_with(|| {
+            EntryCore::new(
+                key,
+                self.next_incarnation.advance(),
+                self.cancellation_policy,
+            )
+        });
+        (entry, &mut self.idle)
     }
 
     fn current_entry(&mut self, id: &EntryId) -> Option<&mut EntryCore> {
@@ -376,12 +402,7 @@ impl Inner {
             let Some(e) = self.entries.get_mut(&key) else {
                 continue;
             };
-            e.snap_version.advance();
-            let snapshot = e.snapshot_now();
-            ctx.effects.push(Effect::Notify {
-                tx: Arc::clone(&e.tx),
-                snapshot,
-            });
+            e.notify(ctx);
         }
     }
 

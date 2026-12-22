@@ -1,6 +1,6 @@
 # Upgrading from 0.3 to 0.4
 
-Use `swr = "0.4.0"` and update any direct `swr-*` dependencies together.
+Use `swr = "0.4.1"` and update any direct `swr-*` dependencies together.
 Types from different minor versions are distinct. The core still targets Rust
 1.85, has no mandatory UI dependency, and takes the same `Runtime`. Existing
 client construction, loaders, policies and query options need no source edits.
@@ -22,6 +22,12 @@ If the executor drops the shared GC task, the next cache command (such as
 `set` or `fetch`) rechecks the pending deadlines and schedules a new wake
 if needed. There is no automatic retry on a stopped executor, and `peek`
 and `stats` do not schedule work.
+
+**Fixed in 0.4.1:** the same recovery rule now applies to dropped polling
+tasks. An unchanged interval keeps its original deadline, and missed periods
+do not queue multiple refreshes. Earlier idle deadlines now wake the existing
+GC task instead of spawning a replacement for each change. No runtime or
+application changes are required.
 
 This does not merge polling intervals, change fetch deduplication or replace
 transport timeouts. Prefix and family invalidations still scan the cache;

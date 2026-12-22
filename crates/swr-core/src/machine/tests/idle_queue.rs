@@ -16,7 +16,13 @@ fn one_alarm_tracks_the_earliest_key_and_fences_obsolete_callbacks() {
             },
         ),
     };
-    let (early, token) = gc_timers(m.handle(short).effects).pop().unwrap();
+    let effects = m.handle(short).effects;
+    assert!(matches!(effects.as_slice(), [Effect::ReleaseSignal(_)]));
+    drop(effects);
+    let mut token = old.clone();
+    let (early, _cancel) = m.inner.resume_gc(&mut token).unwrap();
+    assert_eq!(early, m.now + Duration::from_secs(2));
+    assert!(m.inner.resume_gc(&mut token).is_none());
     let (again, current) = gc_timers(m.handle(Event::TimerFired(token.clone())).effects)
         .pop()
         .unwrap();

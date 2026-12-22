@@ -31,7 +31,8 @@ struct Capacity {
 
 struct Alarm {
     at: Instant,
-    signal: oneshot::Sender<()>,
+    // None while the existing task is waking to pick up an earlier deadline.
+    signal: Option<oneshot::Sender<()>>,
 }
 
 #[derive(Default)]
@@ -48,20 +49,36 @@ pub(super) struct IdleQueue {
 }
 
 impl super::Inner {
-    /// An executor can discard a sleeper even before its first poll. Leave
-    /// deadlines intact and rearm on the next command, never from `Drop`:
-    /// a stopped executor could synchronously discard every replacement.
-    pub(crate) fn abandon_timer(&mut self, token: &TimerToken) -> Option<oneshot::Sender<()>> {
-        if !matches!(token, TimerToken::Gc(generation) if *generation == self.idle.generation) {
+    /// Claim the latest deadline and its signal together. An empty queue or
+    /// a superseded generation means cancellation, not a reschedule.
+    pub(crate) fn resume_gc(
+        &mut self,
+        token: &mut TimerToken,
+    ) -> Option<(Instant, oneshot::Receiver<()>)> {
+        let TimerToken::Gc(generation) = token else {
+            return None;
+        };
+        let alarm = self.idle.alarm.as_mut()?;
+        if *generation != self.idle.generation || alarm.signal.is_some() {
             return None;
         }
-        let alarm = self.idle.alarm.take()?;
-        self.idle.changed = true;
-        Some(alarm.signal)
+        let (signal, cancel) = oneshot::channel();
+        alarm.signal = Some(signal);
+        *generation = self.idle.generation.advance();
+        Some((alarm.at, cancel))
     }
 }
 
 impl IdleQueue {
+    pub(super) fn abandon(&mut self, generation: GcGeneration) -> Option<oneshot::Sender<()>> {
+        if generation != self.generation {
+            return None;
+        }
+        let alarm = self.alarm.take()?;
+        self.changed = true;
+        alarm.signal
+    }
+
     pub(super) fn new(limit: Option<usize>) -> Self {
         Self {
             capacity: limit.map(|max| Capacity {
@@ -127,7 +144,7 @@ impl IdleQueue {
                 queued: at,
                 deadline: at,
             });
-            self.changed = true;
+            self.changed |= self.alarm.as_ref().is_none_or(|alarm| at < alarm.at);
         }
     }
 
@@ -157,17 +174,24 @@ impl IdleQueue {
         }
         self.changed = false;
         let next = self.deadlines.first_key_value().map(|(&(at, _), _)| at);
-        if let (Some(alarm), Some(at)) = (&self.alarm, next) {
-            if alarm.at <= at {
-                return;
+        if let (Some(alarm), Some(at)) = (&mut self.alarm, next) {
+            if at < alarm.at {
+                alarm.at = at;
+                if let Some(signal) = alarm.signal.take() {
+                    ctx.effects.push(Effect::ReleaseSignal(signal));
+                }
             }
+            return;
         }
-        if let Some(old) = self.alarm.take() {
-            ctx.effects.push(Effect::ReleaseSignal(old.signal));
+        if let Some(signal) = self.alarm.take().and_then(|old| old.signal) {
+            ctx.effects.push(Effect::ReleaseSignal(signal));
         }
         if let Some(at) = next {
             let (signal, cancel) = oneshot::channel();
-            self.alarm = Some(Alarm { at, signal });
+            self.alarm = Some(Alarm {
+                at,
+                signal: Some(signal),
+            });
             ctx.effects.push(Effect::ScheduleTimer {
                 token: TimerToken::Gc(self.generation.advance()),
                 at,
@@ -188,7 +212,9 @@ impl IdleQueue {
         let Some(alarm) = self.alarm.take() else {
             return;
         };
-        ctx.effects.push(Effect::ReleaseSignal(alarm.signal));
+        if let Some(signal) = alarm.signal {
+            ctx.effects.push(Effect::ReleaseSignal(signal));
+        }
         self.changed = true;
         for _ in 0..GC_BATCH {
             let Some(first) = self.deadlines.first_entry() else {

@@ -19,7 +19,7 @@ local checkout instead, replace the `swr` line with
 
 ```toml
 [dependencies]
-swr = "0.4.0"
+swr = "0.4.1"
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 

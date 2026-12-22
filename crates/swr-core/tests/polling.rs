@@ -1,10 +1,10 @@
 //! Polling liveness through the public API, without wall-clock sleeps.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
-use swr_core::{QueryOptions, SwrClient};
+use swr_core::{Instant, QueryOptions, Runtime, RuntimeFuture, SwrClient};
 use tokio::sync::Semaphore;
 
 mod common;
@@ -36,6 +36,93 @@ async fn advance(duration: Duration) {
 
 fn seed(client: &SwrClient) {
     client.set::<_, u32, String>("poll", 0);
+}
+
+#[derive(Default)]
+struct PausedExecutor {
+    running: AtomicBool,
+    spawns: AtomicU32,
+}
+
+impl Runtime for PausedExecutor {
+    fn now(&self) -> Instant {
+        common::TestRuntime.now()
+    }
+
+    fn spawn(&self, task: RuntimeFuture) {
+        self.spawns.fetch_add(1, Ordering::Relaxed);
+        if self.running.load(Ordering::Relaxed) {
+            common::TestRuntime.spawn(task);
+        }
+    }
+
+    fn sleep_until(&self, at: Instant) -> RuntimeFuture {
+        common::TestRuntime.sleep_until(at)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_refresh_recovers_on_a_command_without_drift_or_recursive_spawn() {
+    for overdue in [false, true] {
+        let runtime = Arc::new(PausedExecutor::default());
+        let client = SwrClient::new(runtime.clone());
+        let _pin = client.observe::<_, u32, String>("poll", options(None));
+        seed(&client);
+        let calls = Arc::new(AtomicU32::new(0));
+        let every_second = || options(Some(Duration::from_secs(1)));
+        let _resident = client.subscribe("poll", loader(&calls), every_second());
+        assert_eq!(runtime.spawns.load(Ordering::Relaxed), 1);
+        advance(Duration::from_millis(500)).await;
+        assert_eq!(client.stats().subscribers, 2);
+        assert!(client.peek::<_, u32, String>("poll").is_some());
+        assert_eq!(runtime.spawns.load(Ordering::Relaxed), 1);
+        // A command for a different key must also retry, even without a new poller.
+        client.invalidate("absent");
+        assert_eq!(runtime.spawns.load(Ordering::Relaxed), 2);
+        if overdue {
+            advance(Duration::from_secs(10)).await;
+        }
+        runtime.running.store(true, Ordering::Relaxed);
+        let _peer = client.subscribe("poll", loader(&calls), every_second());
+        assert_eq!(runtime.spawns.load(Ordering::Relaxed), 3);
+        settle().await;
+        if !overdue {
+            advance(Duration::from_millis(490)).await;
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            advance(Duration::from_millis(20)).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejecting_every_timer_has_bounded_retries_and_recovers_all_keys() {
+    let runtime = Arc::new(PausedExecutor::default());
+    let client = SwrClient::new(runtime.clone());
+    let poll = options(Some(Duration::from_secs(1)));
+    let _observers: Vec<_> = (0..256_u32)
+        .map(|i| client.observe::<_, u32, String>((i,), poll.clone()))
+        .collect();
+    let before = runtime.spawns.load(Ordering::Relaxed);
+    client.invalidate("unrelated");
+    let after = runtime.spawns.load(Ordering::Relaxed);
+    assert!(
+        (1..=32).contains(&(after - before)),
+        "retried {} of 256",
+        after - before
+    );
+
+    runtime.running.store(true, Ordering::Relaxed);
+    for _ in 0..256 {
+        client.invalidate("unrelated");
+    }
+    assert_eq!(runtime.spawns.load(Ordering::Relaxed) - after, 256);
+    settle().await;
+    advance(Duration::from_millis(1010)).await;
+    // Observers have no loader: each tick must schedule just the next timer.
+    assert_eq!(runtime.spawns.load(Ordering::Relaxed) - after, 512);
 }
 
 /// Each kind of transient subscriber must preserve a resident poller's progress.

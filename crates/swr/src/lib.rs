@@ -16,7 +16,7 @@
 //! A GPUI app that brings no tokio disables the defaults:
 //!
 //! ```toml
-//! swr = { version = "0.4.0", default-features = false, features = ["gpui"] }
+//! swr = { version = "0.4.1", default-features = false, features = ["gpui"] }
 //! ```
 //!
 //! and builds its client with `swr::gpui::client(cx)`. To supply your own

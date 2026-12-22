@@ -96,6 +96,13 @@ wake does not replay missed ticks. A busy entry does not start a second
 request. The last polling lease cancels the timer. A deadline beyond the
 clock's range does not arm a sleeper.
 
+If the executor drops a polling task, the next cache command (even for a
+different key) starts recovery. Many lost timers are retried in bounded
+batches across commands. Subscribing again at the same interval rechecks
+that key immediately and keeps the original deadline. If it has passed, the
+key gets one tick, not a burst. `peek()` and `stats()` never restart timers.
+Recovery needs another command and a working runtime.
+
 Polling is opt-in, not a cache size limit. GC only removes idle entries;
 choose a finite `gc_time` and optionally limit the number of idle keys.
 Keep a `SwrClient` alive, use `downgrade()` when a stored loader needs the
@@ -131,6 +138,8 @@ sizes separately: this is neither a byte budget nor a cap on active queries.
 One client-level alarm serves finite idle deadlines. Large sets of due keys
 are collected in batches, outside the polling schedule. Extending a deadline
 can reuse an earlier wake, which checks the new deadline before collecting.
+Moving a deadline earlier interrupts the existing sleep. If several deadlines
+move earlier before the task runs, it picks up the earliest one in a single wake.
 The optional capacity index adds logarithmic work on idle hits. Without a
 limit, ordinary hot hits that extend an existing deadline do not reindex it.
 

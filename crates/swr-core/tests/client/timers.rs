@@ -100,6 +100,105 @@ async fn losing_one_gc_task_does_not_disable_idle_collection() {
     assert_eq!(client.stats().expirations, 2);
 }
 
+struct HoldFirst {
+    first: mpsc::UnboundedSender<RuntimeFuture>,
+    spawns: AtomicU32,
+}
+
+impl Runtime for HoldFirst {
+    fn now(&self) -> Instant {
+        TestRuntime.now()
+    }
+
+    fn spawn(&self, task: RuntimeFuture) {
+        if self.spawns.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.first.send(task).unwrap();
+        } else {
+            TestRuntime.spawn(task);
+        }
+    }
+
+    fn sleep_until(&self, at: Instant) -> RuntimeFuture {
+        TestRuntime.sleep_until(at)
+    }
+}
+
+fn poll_sleep(task: &mut RuntimeFuture) {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(task.as_mut().poll(&mut cx).is_pending());
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_a_polled_refresh_respects_remaining_subscriptions() {
+    for keep in [true, false] {
+        let (first, mut tasks) = mpsc::unbounded_channel();
+        let runtime = Arc::new(HoldFirst {
+            first,
+            spawns: AtomicU32::new(0),
+        });
+        let client = SwrClient::new(runtime.clone());
+        let _pin = client.observe::<_, u32, String>("poll", QueryOptions::immutable());
+        client.set::<_, u32, String>("poll", 0);
+        let calls = Arc::new(AtomicU32::new(0));
+        let poller = client.subscribe(
+            "poll",
+            counting_fetcher(&calls),
+            QueryOptions {
+                refresh_interval: Some(Duration::from_secs(2)),
+                ..QueryOptions::immutable()
+            },
+        );
+        let mut task = tasks.try_recv().unwrap();
+        poll_sleep(&mut task);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        drop(task);
+        assert_eq!(runtime.spawns.load(Ordering::Relaxed), 1);
+        if !keep {
+            drop(poller);
+        }
+        client.invalidate("unrelated");
+        assert_eq!(runtime.spawns.load(Ordering::Relaxed), 1 + u32::from(keep));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), u32::from(keep));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn gc_recovers_if_dropped_on_either_side_of_a_reschedule() {
+    for resumed in [true, false] {
+        let (first, mut tasks) = mpsc::unbounded_channel();
+        let runtime = Arc::new(HoldFirst {
+            first,
+            spawns: AtomicU32::new(0),
+        });
+        let client = SwrClient::new(runtime.clone());
+        client.set::<_, u32, ()>("late", 1);
+        let mut task = tasks.try_recv().unwrap();
+        poll_sleep(&mut task);
+        let early = client.observe::<_, u32, ()>(
+            "early",
+            QueryOptions {
+                gc_time: Duration::from_secs(1),
+                ..QueryOptions::immutable()
+            },
+        );
+        client.set::<_, u32, ()>("early", 2);
+        drop(early);
+        if resumed {
+            poll_sleep(&mut task);
+        }
+        drop(task);
+        assert_eq!(runtime.spawns.load(Ordering::Relaxed), 1);
+        client.invalidate("unrelated");
+        assert_eq!(runtime.spawns.load(Ordering::Relaxed), 2);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(client.peek::<_, u32, ()>("early").is_none());
+        assert!(client.peek::<_, u32, ()>("late").is_some());
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        assert_eq!(client.stats().expirations, 2);
+    }
+}
+
 struct TrackedTimers(mpsc::UnboundedSender<oneshot::Receiver<()>>);
 
 impl Runtime for TrackedTimers {

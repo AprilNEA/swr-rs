@@ -105,12 +105,14 @@ SWR_SECONDS=900 cargo test --release --locked --test stress wall_clock -- --noca
   time. `idle_result` reports queued tasks before the first yield, resident
   tasks/timers after yielding, and zero retained keys/payloads. The meter's
   final `tasks`/`timers` lines give lifetime totals, peaks and live counts.
-- `candidate_shared_gc` repeats the idle workload with a candidate-only
-  resource contract: at least 100 co-resident keys must use at most two SWR
-  task spawns/peak tasks and two peak timers, rather than one sleeping task
-  per key. This test is ignored by default so the portable tests can run
-  unchanged on 0.3.1. Run the explicit `--ignored --exact` command on the
-  candidate before release; an ordinary suite run does not check this contract.
+- `candidate_shared_gc` checks two bursts of `SWR_KEYS` keys plus two controls.
+  Strictly decreasing deadlines must queue just one task before the first
+  yield. Once that task is asleep, mixed earlier deadlines must reuse it.
+  Ten checkpoints verify individual keys and payload lifetimes before and
+  after each deadline group. The test then repeats the equal-deadline idle
+  workload. It bounds peak tasks and timers, not the number of batches to
+  drain a large backlog. Use `--ignored --exact` on the candidate only; the
+  portable suite can still run unchanged on earlier releases.
 - `virtual_days` advances one hour at a time (up to 365 days). It verifies
   progress, stale data during errors, recovery and pending-loader cancellation.
   It is a clock test, not elapsed uptime.

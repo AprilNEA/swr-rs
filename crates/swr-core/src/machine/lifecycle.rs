@@ -6,6 +6,9 @@ use super::activity::Intent;
 use super::{Effect, EntryCore, Inner, TimerToken, Transition};
 use crate::{Instant, QueryKey, SwrEvent};
 
+// Bound work per command even if the executor rejects every replacement.
+const REFRESH_RETRY_BATCH: usize = 32;
+
 /// Polling is anchored to a valid fetch commit, first enablement, or a tick.
 /// Subscriber changes recompute the deadline without moving that anchor.
 pub(super) struct RefreshTimer {
@@ -62,6 +65,24 @@ impl EntryCore {
 }
 
 impl Inner {
+    /// A runtime can discard an unpolled future synchronously in `spawn`.
+    /// Only retire its own signal here. The next command reapplies the normal
+    /// scheduling rules after any changes to subscriptions or completed reads.
+    pub(crate) fn abandon_timer(&mut self, token: &TimerToken) -> Option<oneshot::Sender<()>> {
+        match token {
+            TimerToken::Gc(generation) => self.idle.abandon(*generation),
+            TimerToken::Refresh(entry, generation) => {
+                let e = self.current_entry(entry)?;
+                if *generation != e.refresh_gen {
+                    return None;
+                }
+                let signal = e.refresh.as_mut()?.signal.take()?;
+                self.lost_refresh.push_back((entry.clone(), *generation));
+                Some(signal)
+            }
+        }
+    }
+
     pub(super) fn on_broadcast(&mut self, ev: SwrEvent, ctx: &mut Transition) {
         let now = ctx.now;
         let default_stale = self.defaults.stale_time;
@@ -136,6 +157,16 @@ impl Inner {
                 continue;
             };
             e.set_refresh(&key, ctx.restart_refresh.as_ref() == Some(&key), ctx);
+        }
+        // Normal changes take priority. They fence a previously lost timer,
+        // including when its last subscription has just gone away.
+        for _ in 0..self.lost_refresh.len().min(REFRESH_RETRY_BATCH) {
+            let (entry, generation) = self.lost_refresh.pop_front().expect("queued timer");
+            if let Some(e) = self.current_entry(&entry) {
+                if e.refresh_gen == generation {
+                    e.set_refresh(&entry.key, false, ctx);
+                }
+            }
         }
     }
 }
