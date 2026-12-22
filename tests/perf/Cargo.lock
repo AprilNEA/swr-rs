@@ -154,7 +154,7 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 name = "swr-baseline"
 version = "0.0.0"
 dependencies = [
- "swr-core 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "swr-core 0.3.0",
  "tokio",
 ]
 
@@ -162,7 +162,7 @@ dependencies = [
 name = "swr-candidate"
 version = "0.0.0"
 dependencies = [
- "swr-core 0.3.0",
+ "swr-core 0.3.1",
  "tokio",
 ]
 
@@ -180,6 +180,8 @@ dependencies = [
 [[package]]
 name = "swr-core"
 version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c939f41a014746ee224f1865a5cba6782adfe94c042a384f92ff6f082156e20b"
 dependencies = [
  "parking_lot",
  "tokio",
@@ -188,9 +190,7 @@ dependencies = [
 
 [[package]]
 name = "swr-core"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c939f41a014746ee224f1865a5cba6782adfe94c042a384f92ff6f082156e20b"
+version = "0.3.1"
 dependencies = [
  "parking_lot",
  "tokio",

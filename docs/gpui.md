@@ -22,7 +22,7 @@ shader options, and the [migration guide](migration-0.2.md) for 0.1.7 upgrades.
 
 ```toml
 [dependencies]
-swr = { version = "0.3.0", default-features = false, features = ["gpui"] }
+swr = { version = "0.3.1", default-features = false, features = ["gpui"] }
 gpui = { version = "0.3.0", default-features = false }
 gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
 ```
@@ -36,7 +36,7 @@ used as a workaround for GPUI 0.2.2.
 
 ```toml
 [dependencies]
-swr = { version = "0.3.0", default-features = false, features = ["gpui-pre"] }
+swr = { version = "0.3.1", default-features = false, features = ["gpui-pre"] }
 gpui = { package = "gpui-pre", version = "0.3.4", default-features = false }
 gpui_platform = { package = "gpui-pre-platform", version = "0.3.4", features = ["font-kit", "wayland", "x11"] }
 ```

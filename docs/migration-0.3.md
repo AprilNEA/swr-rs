@@ -1,6 +1,6 @@
 # Migrating from 0.2 to 0.3
 
-Change `swr = "0.2.1"` to `swr = "0.3.0"`. Update any direct `swr-*`
+Change `swr = "0.2.1"` to `swr = "0.3.1"`. Update any direct `swr-*`
 dependencies at the same time. Cargo can resolve both minor versions, but
 clients, handles and traits from different versions are different types.
 Check `cargo tree -d` if a downstream adapter rejects the client's type.
