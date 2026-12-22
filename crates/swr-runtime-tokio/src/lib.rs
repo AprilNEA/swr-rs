@@ -9,7 +9,9 @@ use swr_core::{Instant, Runtime, RuntimeFuture};
 /// including `Drop` impls running outside the async context.
 ///
 /// Time goes through [`tokio::time`], so `tokio::time::pause()` works in
-/// tests.
+/// tests, including calls from threads outside the captured runtime.
+/// Shutting down that runtime drops pending tasks; retaining this adapter does
+/// not keep the executor alive or make it usable again.
 #[derive(Clone, Debug)]
 pub struct TokioRuntime {
     handle: tokio::runtime::Handle,
@@ -36,6 +38,7 @@ impl From<tokio::runtime::Handle> for TokioRuntime {
 
 impl Runtime for TokioRuntime {
     fn now(&self) -> Instant {
+        let _guard = self.handle.enter();
         tokio::time::Instant::now().into_std()
     }
 

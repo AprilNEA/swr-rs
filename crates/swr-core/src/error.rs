@@ -13,6 +13,9 @@ pub enum FetchError<E> {
     NoFetcher,
     /// A `CacheOnly` read found no cached data.
     Miss,
+    /// The executor dropped the shared read before it produced a result, for
+    /// example during runtime shutdown or when a loader unwinds. No `E` exists.
+    Interrupted,
 }
 
 impl<E: fmt::Display> fmt::Display for FetchError<E> {
@@ -20,6 +23,7 @@ impl<E: fmt::Display> fmt::Display for FetchError<E> {
         match self {
             Self::Fetch(e) => write!(f, "fetcher failed: {e}"),
             Self::NoFetcher => f.write_str("no fetcher available for this key"),
+            Self::Interrupted => f.write_str("fetch task ended without a result"),
             Self::Miss => f.write_str("cache-only read found no data"),
         }
     }
@@ -29,7 +33,7 @@ impl<E: Error + 'static> Error for FetchError<E> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Fetch(error) => Some(error.as_ref()),
-            Self::Miss | Self::NoFetcher => None,
+            Self::Interrupted | Self::Miss | Self::NoFetcher => None,
         }
     }
 }

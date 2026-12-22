@@ -132,12 +132,23 @@ impl Machine {
         result: Result<ErasedValue, ErasedValue>,
     ) -> HandleOutput {
         let entry = self.entry(key).id(key);
-        self.handle(Event::Commit {
-            flight: Flight {
+        self.finish(
+            Flight {
                 entry,
                 seq: Sequence(seq),
             },
             result,
+        )
+    }
+    fn finish(&mut self, flight: Flight, result: Result<ErasedValue, ErasedValue>) -> HandleOutput {
+        let comparison = self.inner.comparison(&flight);
+        let equal = comparison
+            .as_ref()
+            .filter(|c| result.as_ref().is_ok_and(|value| c.equal(value)));
+        self.handle(Commit {
+            flight: &flight,
+            result,
+            equal,
         })
     }
 

@@ -14,6 +14,14 @@ pub(super) struct GcTimer {
     signal: oneshot::Sender<()>,
 }
 
+/// Polling is anchored to a valid fetch commit, first enablement, or a tick.
+/// Subscriber changes recompute the deadline without moving that anchor.
+pub(super) struct RefreshTimer {
+    anchor: Instant,
+    deadline: Option<Instant>,
+    signal: Option<oneshot::Sender<()>>,
+}
+
 impl EntryCore {
     fn schedule(
         &self,
@@ -50,6 +58,43 @@ impl EntryCore {
                 wake_at: at,
                 deadline: at,
                 signal: self.schedule(key, kind, at, ctx),
+            });
+        }
+    }
+
+    fn set_refresh(&mut self, key: &QueryKey, restart: bool, ctx: &mut Transition) {
+        let interval = self.opts.refresh_interval();
+        let anchor = if restart {
+            ctx.now
+        } else {
+            self.refresh.as_ref().map_or(ctx.now, |timer| timer.anchor)
+        };
+        let deadline = interval.and_then(|interval| anchor.checked_add(interval));
+        if interval.is_some() {
+            if let Some(timer) = &self.refresh {
+                let both_due = !restart
+                    && timer.deadline.is_some_and(|at| at <= ctx.now)
+                    && deadline.is_some_and(|at| at <= ctx.now);
+                if timer.anchor == anchor
+                    && (timer.deadline == deadline || both_due)
+                    && (deadline.is_none() || timer.signal.is_some())
+                {
+                    return;
+                }
+            }
+        }
+        // Fence callbacks that have already escaped the cancelled sleeper.
+        let kind = TimerKind::Refresh(self.refresh_gen.advance());
+        if let Some(timer) = self.refresh.take() {
+            if let Some(signal) = timer.signal {
+                ctx.effects.push(Effect::ReleaseSignal(signal));
+            }
+        }
+        if interval.is_some() {
+            self.refresh = Some(RefreshTimer {
+                anchor,
+                deadline,
+                signal: deadline.map(|at| self.schedule(key, kind, at, ctx)),
             });
         }
     }
@@ -108,6 +153,17 @@ impl Inner {
                 if generation != e.refresh_gen || e.opts.refresh_interval().is_none() {
                     return;
                 }
+                let Some(timer) = &mut e.refresh else { return };
+                if !timer.deadline.is_some_and(|at| ctx.now >= at) {
+                    return;
+                }
+                let Some(signal) = timer.signal.take() else {
+                    return;
+                };
+                ctx.effects.push(Effect::ReleaseSignal(signal));
+                // Skip missed periods: a delayed tick triggers at most one fetch.
+                timer.anchor = ctx.now;
+                timer.deadline = None;
                 // A busy entry or one without a loader only re-arms the timer.
                 if e.start_fetch(key, Intent::Consumer, ctx).is_some() {
                     ctx.mark_touched(key);
@@ -117,38 +173,40 @@ impl Inner {
         }
     }
 
-    /// Apply cancellation first: it can make an entry eligible for GC.
     pub(super) fn post_rules(&mut self, ctx: &mut Transition) {
-        let now = ctx.now;
         let default_gc = self.defaults.gc_time;
         for key in std::mem::take(&mut ctx.touched) {
             let Some(e) = self.entries.get_mut(&key) else {
                 continue;
             };
-            if e.cancel_unused(ctx) {
-                ctx.mark_notify(&key);
-            }
-            // An unrepresentable deadline means never collect, even if the
-            // previous touch had scheduled a finite deadline.
-            let deadline = if e.is_quiescent() {
-                now.checked_add(e.opts.gc_time(default_gc))
-            } else {
-                None
-            };
-            e.set_gc(&key, deadline, ctx);
+            e.after_touch(&key, default_gc, ctx);
         }
         for key in std::mem::take(&mut ctx.refresh_changed) {
             let Some(e) = self.entries.get_mut(&key) else {
                 continue;
             };
-            // Still fence a timer that raced cancellation and already woke.
-            let kind = TimerKind::Refresh(e.refresh_gen.advance());
-            if let Some(signal) = e.refresh_signal.take() {
-                ctx.effects.push(Effect::ReleaseSignal(signal));
-            }
-            if let Some(at) = e.opts.refresh_interval().and_then(|d| now.checked_add(d)) {
-                e.refresh_signal = Some(e.schedule(&key, kind, at, ctx));
-            }
+            e.set_refresh(&key, ctx.restart_refresh.as_ref() == Some(&key), ctx);
         }
+    }
+}
+
+impl EntryCore {
+    /// Apply cancellation first: it can make an entry eligible for GC.
+    pub(super) fn after_touch(
+        &mut self,
+        key: &QueryKey,
+        default_gc: std::time::Duration,
+        ctx: &mut Transition,
+    ) {
+        if self.cancel_unused(ctx) {
+            ctx.mark_notify(key);
+        }
+        // An unrepresentable deadline revokes any previous finite deadline.
+        let deadline = if self.is_quiescent() {
+            ctx.now.checked_add(self.opts.gc_time(default_gc))
+        } else {
+            None
+        };
+        self.set_gc(key, deadline, ctx);
     }
 }

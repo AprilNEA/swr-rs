@@ -78,6 +78,30 @@ refresh. An explicit invalidation overrides that window: even if the value
 was just written, `EnsureFresh` joins the replacement read. An interrupted
 or failed read does not clear the invalidation.
 
+## Polling
+
+Set `QueryOptions::refresh_interval` on a subscription or observer. A key
+has one shared timer and needs a registered loader to issue a request. The
+shortest positive interval wins; `None` and zero contribute no interval.
+`stale_time` does not gate polling. A passive observer is not a pause switch
+for another subscriber.
+
+The clock starts when polling is enabled. An accepted fetch completion
+(success or error) or a tick starts the next period. Changing the shortest
+interval recalculates from that anchor, not from the time the subscriber
+arrived. For example, a five-second poller joined at second four by a
+one-second poller becomes due immediately. Returning to five seconds before
+the timer runs restores the original deadline at second five. A delayed
+wake does not replay missed ticks. A busy entry does not start a second
+request. The last polling lease cancels the timer. A deadline beyond the
+clock's range does not arm a sleeper.
+
+Polling is opt-in, not a cache size limit. GC only removes idle entries;
+choose finite `gc_time` values and bound key cardinality in the application.
+Keep a `SwrClient` alive, use `downgrade()` when a stored loader needs the
+client, and avoid cyclic dependencies between loaders. Use an explicit
+transport timeout for work that might never complete.
+
 ## Request a refresh
 
 `revalidate()` on a remote binding, handle, `Revalidator`, or client returns

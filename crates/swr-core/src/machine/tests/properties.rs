@@ -39,6 +39,7 @@ enum Op {
     DropWaiter(u8),
     Unsubscribe(u8),
     Revalidate,
+    Interrupt(u8),
     CommitPending {
         pick: u8,
         ok: bool,
@@ -74,11 +75,12 @@ fn op_strategy() -> impl Strategy<Value = Op> {
             ReadPolicy::CacheOnly
         ])
         .prop_map(Op::Read),
-        (prop::option::of(1u16..5000), 0u16..5000)
+        (prop::option::of(0u16..5000), 0u16..5000)
             .prop_map(|(poll, gc)| Op::Subscribe { poll, gc }),
         any::<u8>().prop_map(Op::DropWaiter),
         any::<u8>().prop_map(Op::Unsubscribe),
         Just(Op::Revalidate),
+        any::<u8>().prop_map(Op::Interrupt),
         (any::<u8>(), any::<bool>()).prop_map(|(pick, ok)| Op::CommitPending { pick, ok }),
         (0u64..6, any::<bool>()).prop_map(|(seq, ok)| Op::CommitJunk { seq, ok }),
         any::<u32>().prop_map(Op::MutateSet),
@@ -117,17 +119,13 @@ fn response(ok: bool) -> Result<ErasedValue, ErasedValue> {
 }
 
 /// Incarnation zero is never issued, even when the sequence aliases a flight.
-fn foreign_commit(k: &QueryKey, seq: u64, ok: bool) -> Event {
-    let entry = EntryId {
-        key: k.clone(),
-        incarnation: Incarnation::default(),
-    };
-    Event::Commit {
-        flight: Flight {
-            entry,
-            seq: Sequence(seq),
+fn foreign_flight(k: &QueryKey, seq: u64) -> Flight {
+    Flight {
+        entry: EntryId {
+            key: k.clone(),
+            incarnation: Incarnation::default(),
         },
-        result: response(ok),
+        seq: Sequence(seq),
     }
 }
 
@@ -172,16 +170,17 @@ impl Pending {
             }
             Op::Unsubscribe(p) => m.unsubscribe(k, pick(&mut self.subs, p)?).effects,
             Op::Revalidate => m.handle(Revalidate(k.clone())).effects,
+            Op::Interrupt(p) => m.handle(Interrupted(pick(&mut self.flights, p)?)).effects,
             Op::CommitPending { pick: p, ok } => {
                 let flight = pick(&mut self.flights, p)?;
-                m.handle(Event::Commit {
-                    flight,
-                    result: response(ok),
-                })
-                .effects
+                m.finish(flight, response(ok)).effects
             }
             Op::CommitJunk { seq, ok } => {
-                assert!(m.handle(foreign_commit(k, seq, ok)).effects.is_empty());
+                assert!(
+                    m.finish(foreign_flight(k, seq), response(ok))
+                        .effects
+                        .is_empty()
+                );
                 Vec::new()
             }
             Op::MutateSet(v) => m.mutate_set(k, v).effects,
@@ -241,6 +240,17 @@ impl Pending {
         };
         let snapshot = e.snapshot_now();
         assert_eq!(e.opts.subs.len(), self.subs.len());
+        let mut expected = BTreeMap::new();
+        for d in e
+            .opts
+            .subs
+            .values()
+            .filter_map(|o| o.refresh_interval)
+            .filter(|d| !d.is_zero())
+        {
+            *expected.entry(d).or_default() += 1;
+        }
+        assert_eq!(e.opts.intervals, expected);
         assert_eq!(e.waiters, self.waiters.len());
         let active = match &e.activity {
             Activity::Mutating(batch) => batch.active.get(),
@@ -250,6 +260,7 @@ impl Pending {
         assert_eq!(snapshot.is_mutating, !self.writes.is_empty());
         assert!(snapshot.data_seq <= e.seq.get());
         assert!(snapshot.error_seq <= e.seq.get());
+        assert!(snapshot.interrupted_seq <= e.seq.get());
         if let Some(seq) = snapshot.inflight {
             assert!(!snapshot.is_mutating);
             assert_eq!(seq, e.seq.get());

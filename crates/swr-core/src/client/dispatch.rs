@@ -2,13 +2,43 @@
 
 use std::future::poll_fn;
 use std::pin::{Pin, pin};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::Poll;
 
 use tokio::sync::oneshot;
 
 use super::Shared;
-use crate::machine::{Command, Effect, Event, HandleOutput};
+use crate::erased::ErasedValue;
+use crate::machine::{Command, Commit, Effect, Event, Flight, HandleOutput, Interrupted};
+
+/// Arm before calling `spawn`: an executor can discard an unpolled future.
+/// A superseded flight cannot retire its replacement, even after eviction.
+struct FlightGuard {
+    shared: Weak<Shared>,
+    flight: Option<Flight>,
+}
+
+impl FlightGuard {
+    fn finish(mut self, result: Option<Result<ErasedValue, ErasedValue>>) {
+        if let (Some(result), Some(flight), Some(shared)) =
+            (result, self.flight.as_ref(), self.shared.upgrade())
+        {
+            shared.commit(flight, result);
+        }
+        // A signalled cancellation was already settled by the state machine.
+        self.flight = None;
+    }
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        if let Some(flight) = self.flight.take() {
+            if let Some(shared) = self.shared.upgrade() {
+                shared.dispatch(Interrupted(flight));
+            }
+        }
+    }
+}
 
 /// Check cancellation before polling the work, including its first poll.
 /// A revoked timer never needs to register a new OS or browser timeout.
@@ -32,11 +62,43 @@ async fn cancellable<F: Future>(
 impl Shared {
     pub(crate) fn dispatch<C: Command>(self: &Arc<Self>, command: C) -> C::Output {
         let now = self.runtime.now();
+        let output = self.inner.lock().handle(command, now);
+        self.publish(output)
+    }
+
+    fn commit(self: &Arc<Self>, flight: &Flight, result: Result<ErasedValue, ErasedValue>) {
+        let now = self.runtime.now();
+        let mut inner = self.inner.lock();
+        if let Ok(value) = &result {
+            if let Some(comparison) = inner.comparison(flight) {
+                drop(inner);
+                let equal = comparison.equal(value).then_some(&comparison);
+                return self.dispatch(Commit {
+                    flight,
+                    result,
+                    equal,
+                });
+            }
+        }
+        // No comparator or no committed data: finish with a single lock.
+        let output = inner.handle(
+            Commit {
+                flight,
+                result,
+                equal: None,
+            },
+            now,
+        );
+        drop(inner);
+        self.publish(output);
+    }
+
+    pub(super) fn publish<T>(self: &Arc<Self>, output: HandleOutput<T>) -> T {
         let HandleOutput {
             outcome,
             effects,
             retired,
-        } = self.inner.lock().handle(command, now);
+        } = output;
         // Publish the transition before destructors can re-enter this client.
         for effect in effects {
             self.execute(effect);
@@ -52,15 +114,14 @@ impl Shared {
                 fetcher,
                 cancel,
             } => {
-                let weak = Arc::downgrade(self);
+                let guard = FlightGuard {
+                    shared: Arc::downgrade(self),
+                    flight: Some(flight),
+                };
                 self.runtime.spawn(Box::pin(async move {
                     let load = async move { fetcher().await };
-                    let Some(result) = cancellable(load, cancel).await else {
-                        return;
-                    };
-                    if let Some(shared) = weak.upgrade() {
-                        shared.dispatch(Event::Commit { flight, result });
-                    }
+                    let result = cancellable(load, cancel).await;
+                    guard.finish(result);
                 }));
             }
             Effect::ReleaseSignal(signal) => drop(signal),

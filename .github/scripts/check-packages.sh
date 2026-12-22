@@ -22,6 +22,8 @@ publish = false
 [features]
 runtime = ["swr/default"]
 http = ["swr/reqwest", "swr/ureq"]
+reqwest = ["swr/reqwest"]
+ureq = ["swr/ureq"]
 gpui = ["swr/gpui", "dep:swr-gpui", "dep:official"]
 gpui-pre = ["swr/gpui-pre", "dep:swr-gpui-pre", "dep:pre"]
 nsh = ["swr/nsh", "dep:swr-nsh"]
@@ -65,6 +67,20 @@ pub fn refresh(handle: &swr::QueryHandle<u32, String>) -> swr_core::RevalidateOu
     handle.revalidate()
 }
 
+#[cfg(any(feature = "http", feature = "reqwest"))]
+pub fn reqwest_fetcher(fetcher: swr::reqwest::JsonFetcher<u32, u32>) -> swr::reqwest::JsonFetcher<u32, u32> {
+    use swr::reqwest::JsonFetcher;
+    let cloned: JsonFetcher<u32, u32> = fetcher.clone();
+    cloned
+}
+
+#[cfg(any(feature = "http", feature = "ureq"))]
+pub fn ureq_fetcher(fetcher: swr::ureq::JsonFetcher<u32, u32>) -> swr::ureq::JsonFetcher<u32, u32> {
+    use swr::ureq::JsonFetcher;
+    let cloned: JsonFetcher<u32, u32> = fetcher.clone();
+    cloned
+}
+
 #[cfg(feature = "nsh")]
 pub fn native_shell(client: swr::SwrClient) -> swr_nsh::Client {
     let policy = swr::CancellationPolicy::CancelWhenUnused;
@@ -78,6 +94,10 @@ cat > "$scratch/consumer/src/main.rs" <<'RUST'
 fn main() {
     // Keep the API exercise functions in the linked binary without starting a
     // native event loop. This catches linker failures that cargo check misses.
+    #[cfg(any(feature = "http", feature = "reqwest"))]
+    std::hint::black_box(swr_package_consumer::reqwest_fetcher as fn(swr::reqwest::JsonFetcher<u32, u32>) -> swr::reqwest::JsonFetcher<u32, u32>);
+    #[cfg(any(feature = "http", feature = "ureq"))]
+    std::hint::black_box(swr_package_consumer::ureq_fetcher as fn(swr::ureq::JsonFetcher<u32, u32>) -> swr::ureq::JsonFetcher<u32, u32>);
     #[cfg(feature = "gpui")]
     std::hint::black_box(swr_package_consumer::official as fn(&mut official::App) -> swr_core::SwrClient);
     #[cfg(feature = "gpui-pre")]
@@ -132,8 +152,8 @@ reject_dependency() {
 }
 
 # Resolve without a consumer-side libc constraint, including on Linux.
-for features in '' runtime runtime,http nsh gpui-pre gpui gpui,gpui-pre; do
-    tree=$(cargo tree --manifest-path "$manifest" --features "$features" --edges normal,build --prefix none)
+for features in '' runtime runtime,http nsh gpui-pre gpui gpui,gpui-pre reqwest ureq; do
+    tree=$(cargo tree --manifest-path "$manifest" --no-default-features --features "$features" --edges normal,build --prefix none)
     require_package swr "$tree"
     require_package swr-core "$tree"
     reject_dependency '^(zed-async-tar |xattr v0\.2\.)' "$tree"
@@ -143,6 +163,20 @@ for features in '' runtime runtime,http nsh gpui-pre gpui gpui,gpui-pre; do
     if [[ "$features" == *http* ]]; then
         require_package swr-reqwest "$tree"
         require_package swr-ureq "$tree"
+    fi
+    if [[ "$features" == reqwest ]]; then
+        require_package swr-reqwest "$tree"
+        reject_dependency '^(swr-ureq|ureq) v' "$tree"
+    fi
+    if [[ "$features" == ureq ]]; then
+        require_package swr-ureq "$tree"
+        reject_dependency '^(swr-reqwest|reqwest) v' "$tree"
+    fi
+    if [[ "$features" == reqwest || "$features" == ureq ]]; then
+        # HTTP transports may depend on Tokio internally; they must not pull
+        # in either facade runtime or unrelated UI adapters.
+        reject_dependency '^swr-runtime-(tokio|web) v' "$tree"
+        reject_dependency '^swr-(gpui|gpui-pre|nsh) v' "$tree"
     fi
     if [[ "$features" == nsh ]]; then
         require_package swr-nsh "$tree"
@@ -166,7 +200,7 @@ for features in '' runtime runtime,http nsh gpui-pre gpui gpui,gpui-pre; do
         grep -q '^gpui-pre v0\.3\.4' <<< "$tree"
     fi
     reject_dependency '^(gpui-pre-platform|gpui_platform) v' "$tree"
-    cargo run --manifest-path "$manifest" --features "$features"
+    cargo run --manifest-path "$manifest" --no-default-features --features "$features"
     echo "Verified extracted consumer and dependency closure: ${features:-no-GUI}"
 done
 

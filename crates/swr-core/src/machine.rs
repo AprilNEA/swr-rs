@@ -2,13 +2,13 @@
 //!
 //! `Inner` handles events synchronously and returns [`Effect`]s. The async
 //! shell in [`crate::client`] runs loaders, publishes snapshots, and schedules
-//! timers outside the lock. Structural sharing compares values under the lock.
+//! timers outside the lock. User equality runs outside the lock, then a commit rechecks its ticket.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 
 use crate::erased::{ErasedCompare, ErasedFetcher, ErasedValue};
 use crate::key::QueryKey;
@@ -19,6 +19,7 @@ use crate::{CancellationPolicy, Instant};
 mod activity;
 mod content;
 mod event;
+mod flight;
 mod identity;
 mod lifecycle;
 mod read;
@@ -28,11 +29,13 @@ mod write;
 
 use activity::Activity;
 use content::Content;
+pub(crate) use event::Flight;
 pub(crate) use event::{
     BeginMutation, Command, Effect, Event, HandleOutput, Read, ReadOutcome, Registration,
     Revalidate, Subscribe, Subscription, WaiterToken,
 };
-use event::{Flight, TimerKind, TimerToken};
+use event::{TimerKind, TimerToken};
+pub(crate) use flight::{Commit, Interrupted};
 pub(crate) use identity::{EntryId, Sequence, SnapshotVersion, SubscriptionId};
 use identity::{GcGeneration, Incarnation, RefreshGeneration};
 pub(crate) use write::{Invalidation, MutationResult, MutationToken};
@@ -41,6 +44,9 @@ pub(crate) use write::{Invalidation, MutationResult, MutationToken};
 #[derive(Default)]
 struct EntryOptions {
     subs: HashMap<SubscriptionId, QueryOptions>,
+    /// Multiplicity of each positive interval; mounting an observer must not
+    /// scan the entire subscriber set to discover that nothing changed.
+    intervals: BTreeMap<Duration, usize>,
     /// `gc_time` from the most recent `Read`/`Subscribe` touch.
     /// Subscriptions are included so a sole subscriber's
     /// `gc_time` still applies after it unsubscribes.
@@ -58,9 +64,29 @@ impl EntryOptions {
             .unwrap_or(default_gc)
     }
 
-    /// Min non-`None` interval among active subscribers.
+    fn subscribe(&mut self, id: SubscriptionId, opts: QueryOptions) {
+        if let Some(d) = opts.refresh_interval.filter(|d| !d.is_zero()) {
+            *self.intervals.entry(d).or_default() += 1;
+        }
+        self.subs.insert(id, opts);
+    }
+
+    fn unsubscribe(&mut self, id: SubscriptionId) -> bool {
+        let Some(opts) = self.subs.remove(&id) else {
+            return false;
+        };
+        if let Some(d) = opts.refresh_interval.filter(|d| !d.is_zero()) {
+            let count = self.intervals.get_mut(&d).expect("registered interval");
+            *count -= 1;
+            if *count == 0 {
+                self.intervals.remove(&d);
+            }
+        }
+        true
+    }
+
     fn refresh_interval(&self) -> Option<Duration> {
-        self.subs.values().filter_map(|o| o.refresh_interval).min()
+        self.intervals.first_key_value().map(|(&d, _)| d)
     }
 
     /// Broadcast/refresh side: min `stale_time` among active subscribers.
@@ -101,12 +127,14 @@ struct EntryCore {
     content: Content,
     activity: Activity,
     seq: Sequence,
+    /// Last unexpectedly dropped flight. Survives coalesced watch updates.
+    interrupted: Sequence,
     cancellation_policy: CancellationPolicy,
     waiters: usize,
     gc_gen: GcGeneration,
     gc: Option<lifecycle::GcTimer>,
     refresh_gen: RefreshGeneration,
-    refresh_signal: Option<oneshot::Sender<()>>,
+    refresh: Option<lifecycle::RefreshTimer>,
     /// Focus-triggered revalidation is suppressed until this instant
     /// (SWR's `focusThrottleInterval`). Re-armed on each accepted focus event.
     focus_blocked_until: Option<Instant>,
@@ -133,12 +161,13 @@ impl EntryCore {
             content: Content::default(),
             activity: Activity::Idle,
             seq: Sequence::default(),
+            interrupted: Sequence::default(),
             cancellation_policy,
             waiters: 0,
             gc_gen: GcGeneration::default(),
             gc: None,
             refresh_gen: RefreshGeneration::default(),
-            refresh_signal: None,
+            refresh: None,
             focus_blocked_until: None,
             fetcher: None,
             compare: None,
@@ -204,6 +233,8 @@ pub(crate) struct Transition {
     /// Keys whose refresh scheduling basis changed; the refresh post-rule
     /// runs over these.
     refresh_changed: Vec<QueryKey>,
+    /// Only a completed flight (one per command) restarts the polling period.
+    restart_refresh: Option<QueryKey>,
 }
 
 impl Transition {
@@ -215,11 +246,16 @@ impl Transition {
             notify: Vec::new(),
             touched: Vec::new(),
             refresh_changed: Vec::new(),
+            restart_refresh: None,
         }
     }
 
     fn mark(keys: &mut Vec<QueryKey>, key: &QueryKey) {
-        if !keys.contains(key) {
+        // A command targets one entry or visits each entry once in map order.
+        // Repeated marks (e.g. invalidate + start_fetch) are adjacent. The
+        // cancellation post-rule can only add a mark for a single-key change.
+        // Scanning every prior mark would make prefix invalidation quadratic.
+        if keys.last() != Some(key) {
             keys.push(key.clone());
         }
     }
@@ -232,6 +268,10 @@ impl Transition {
         Self::mark(&mut self.touched, key);
     }
 
+    fn restart_refresh(&mut self, key: &QueryKey) {
+        self.restart_refresh = Some(key.clone());
+        self.mark_refresh_changed(key);
+    }
     fn mark_refresh_changed(&mut self, key: &QueryKey) {
         Self::mark(&mut self.refresh_changed, key);
     }

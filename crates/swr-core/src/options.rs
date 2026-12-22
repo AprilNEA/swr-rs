@@ -30,6 +30,15 @@ pub struct QueryOptions {
     /// Delay before an idle entry is garbage-collected. Default: 300 seconds.
     pub gc_time: Duration,
     /// Background refresh interval while subscribed. Default: `None`.
+    /// The shortest positive interval among active subscribers wins; `None`
+    /// and zero disable polling for that subscriber. Unrepresentable deadlines
+    /// are not scheduled. Dropping the last polling subscriber cancels its timer.
+    ///
+    /// Deadlines are measured from the last accepted fetch completion (success
+    /// or failure), first enablement, or last timer tick. Subscriber changes
+    /// recompute from that anchor rather than postponing polling. An overdue
+    /// deadline triggers once, without replaying missed periods. Busy entries
+    /// never start an overlapping fetch; a completion restarts the interval.
     pub refresh_interval: Option<Duration>,
     /// Revalidate stale entries on [`SwrEvent::Focus`] broadcasts. Default: `true`.
     pub revalidate_on_focus: bool,

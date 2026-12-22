@@ -16,7 +16,7 @@ workspace = true
 [dependencies]
 swr-core.workspace = true
 serde.workspace = true
-# `sync` only, for the oneshot bridging worker threads to the async side;
+# `sync` only, for bounded admission and the worker result channel;
 # stays runtime-agnostic (same policy as swr-core).
 tokio = { workspace = true, features = ["sync"] }
 # TLS backends are the application's choice; enable one via your own ureq

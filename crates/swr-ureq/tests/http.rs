@@ -19,22 +19,31 @@ struct User {
 
 type Responder = Arc<dyn Fn(&str) -> (u16, String) + Send + Sync>;
 
+struct ServerGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for ServerGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Serve canned responses; `respond` sees the full request head and returns
 /// `(status, json_body)`. Returns the base URL and a connection counter
 /// (`connection: close` makes connections equal upstream requests).
-async fn serve(respond: Responder) -> (String, Arc<AtomicU32>) {
+async fn serve(respond: Responder) -> (String, Arc<AtomicU32>, ServerGuard) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let base = format!("http://{}", listener.local_addr().expect("addr"));
     let hits = Arc::new(AtomicU32::new(0));
     let counter = Arc::clone(&hits);
-    tokio::spawn(async move {
+    let server = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
             };
             counter.fetch_add(1, Ordering::SeqCst);
             let respond = Arc::clone(&respond);
-            tokio::spawn(async move {
+            connections.spawn(async move {
                 let mut head = Vec::new();
                 let mut chunk = [0u8; 1024];
                 while !head.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -54,14 +63,15 @@ async fn serve(respond: Responder) -> (String, Arc<AtomicU32>) {
                 let _ = stream.write_all(response.as_bytes()).await;
                 let _ = stream.shutdown().await;
             });
+            while connections.try_join_next().is_some() {}
         }
     });
-    (base, hits)
+    (base, hits, ServerGuard(server))
 }
 
 #[tokio::test]
 async fn get_json_end_to_end_with_caching() {
-    let (base, hits) = serve(Arc::new(|head: &str| {
+    let (base, hits, _server) = serve(Arc::new(|head: &str| {
         assert!(
             head.starts_with("GET /users/1 "),
             "unexpected request: {head}"
@@ -98,7 +108,7 @@ async fn get_json_end_to_end_with_caching() {
 
 #[tokio::test]
 async fn non_2xx_surfaces_as_a_status_error() {
-    let (base, _) = serve(Arc::new(|_head: &str| {
+    let (base, _, _server) = serve(Arc::new(|_head: &str| {
         (404, r#"{"error":"nope"}"#.to_string())
     }))
     .await;
@@ -116,7 +126,7 @@ async fn non_2xx_surfaces_as_a_status_error() {
 
 #[tokio::test]
 async fn invalid_json_surfaces_as_a_decode_error() {
-    let (base, _) = serve(Arc::new(|_head: &str| (200, "not json".to_string()))).await;
+    let (base, _, _server) = serve(Arc::new(|_head: &str| (200, "not json".to_string()))).await;
 
     let users: JsonFetcher<u64, User> =
         JsonFetcher::get(ureq::Agent::new_with_defaults(), move |id| {
@@ -131,7 +141,7 @@ async fn invalid_json_surfaces_as_a_decode_error() {
 
 #[tokio::test]
 async fn exchange_controls_method_and_headers() {
-    let (base, _) = serve(Arc::new(|head: &str| {
+    let (base, _, _server) = serve(Arc::new(|head: &str| {
         assert!(head.starts_with("GET /items?id=7 "), "unexpected: {head}");
         assert!(head.contains("x-swr: on"), "missing header: {head}");
         (200, r#"{"id":7,"name":"widget"}"#.to_string())
@@ -149,4 +159,100 @@ async fn exchange_controls_method_and_headers() {
         });
     let item = items.fetch(7).await.expect("fetch");
     assert_eq!(item.name, "widget");
+}
+
+#[tokio::test]
+async fn agent_controls_redirect_and_status_semantics() {
+    for (status, status_errors) in [(302, true), (404, false)] {
+        let (base, _, _server) = serve(Arc::new(move |_| (status, "7".to_owned()))).await;
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .max_redirects(0)
+                .http_status_as_error(status_errors)
+                .build(),
+        );
+        let fetcher: JsonFetcher<(), u32> = JsonFetcher::get(agent, move |_| base.clone());
+        assert_eq!(fetcher.fetch(()).await.unwrap(), 7);
+    }
+}
+
+#[tokio::test]
+async fn default_json_limit_accepts_boundary_and_rejects_larger_body() {
+    const LIMIT: usize = 10 * 1024 * 1024;
+    for size in [LIMIT, LIMIT + 1] {
+        // A JSON string occupies exactly size bytes, including its quotes.
+        let body = format!("\"{}\"", "x".repeat(size - 2));
+        let (base, _, _server) = serve(Arc::new(move |_| (200, body.clone()))).await;
+        let fetcher: JsonFetcher<(), String> =
+            JsonFetcher::get(ureq::Agent::new_with_defaults(), move |_| base.clone());
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), fetcher.fetch(()))
+            .await
+            .unwrap();
+        if size == LIMIT {
+            assert_eq!(result.unwrap().len(), LIMIT - 2);
+        } else {
+            assert!(
+                matches!(&result, Err(ureq::Error::Json(error)) if error.to_string().contains("larger than request limit: 10485760")),
+                "{result:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn supplied_agent_timeout_releases_connection_and_admission() {
+    use std::num::NonZeroUsize;
+    use std::time::Duration;
+
+    // Exercise both a stalled response head and a stalled response body.
+    for send_head in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0);
+                head.extend_from_slice(&buf[..n]);
+            }
+            if send_head {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+            }
+            // EOF proves the failed exchange released its connection.
+            assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
+            let _ = closed_tx.send(());
+        });
+        let _server = ServerGuard(server);
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_millis(100)))
+                .build(),
+        );
+        let fetcher: JsonFetcher<(), u32> = JsonFetcher::get(agent, move |_| base.clone())
+            .with_max_concurrency(NonZeroUsize::new(1).unwrap());
+        let result = tokio::time::timeout(Duration::from_secs(3), fetcher.fetch(()))
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(ureq::Error::Timeout(_))), "{result:?}");
+        tokio::time::timeout(Duration::from_secs(3), closed_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        // The listener has been dropped. Another request must get a transport
+        // error rather than remain blocked behind a leaked admission permit.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), fetcher.fetch(()))
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
 }

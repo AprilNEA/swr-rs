@@ -136,6 +136,7 @@ impl Drop for WaiterGuard<'_> {
 enum WaitOutcome {
     Data(ErasedValue),
     Error(ErasedValue),
+    Interrupted,
     Closed,
 }
 
@@ -173,7 +174,8 @@ impl SwrClient {
     /// # Errors
     ///
     /// Returns [`FetchError::Miss`] for an empty cache-only read or
-    /// [`FetchError::Fetch`] when the requested data could not be loaded.
+    /// [`FetchError::Fetch`] for a loader error. [`FetchError::Interrupted`]
+    /// means the shared task was dropped before it produced a result.
     pub async fn fetch<K, T, E, F>(
         &self,
         key: K,
@@ -199,8 +201,8 @@ impl SwrClient {
     /// value equals the cached one (per `T: PartialEq`) keep the existing
     /// `Arc`, so consumers can detect "content unchanged" with
     /// [`Arc::ptr_eq`]. Freshness, seq progression, and notifications are
-    /// unaffected. Equality runs under the cache lock, so `T::eq` must not
-    /// call back into the same cache.
+    /// unaffected. Equality runs outside the lock; a newer write made during
+    /// comparison wins. Replacing the comparator can forgo sharing for this commit.
     ///
     /// # Errors
     ///
@@ -268,6 +270,7 @@ impl SwrClient {
                         // The entry was GC'd mid-wait. Re-issue the full
                         // read — the rebuilt entry restarts its seq space, so
                         // the old target must be replaced, not reused.
+                        WaitOutcome::Interrupted => return Err(FetchError::Interrupted),
                         WaitOutcome::Closed => {}
                     }
                 }
@@ -309,11 +312,15 @@ impl SwrClient {
                         .expect("error_seq advanced implies error present");
                     return WaitOutcome::Error(error);
                 }
-                snapshot.inflight.is_none() && !snapshot.is_mutating
+                if snapshot.interrupted_seq >= target.get() {
+                    return WaitOutcome::Interrupted;
+                }
+                (snapshot.inflight.is_none() && !snapshot.is_mutating).then_some(snapshot.version)
             };
-            if poke {
+            if let Some(observed) = poke {
                 // Revalidation deduplicates pokes. Always park before rechecking.
-                self.shared.dispatch(Event::WaitPoke(entry.clone()));
+                self.shared
+                    .dispatch(Event::WaitPoke(entry.clone(), observed));
             }
             if rx.changed().await.is_err() {
                 return WaitOutcome::Closed;
@@ -378,8 +385,8 @@ impl SwrClient {
     /// value equals the cached one (per `T: PartialEq`) keep the existing
     /// `Arc`. A subscriber can then skip rebuilding downstream views with an
     /// O(1) [`Arc::ptr_eq`] check on the snapshot data. Notifications still
-    /// fire on every commit. As with [`Self::fetch_eq`], `T::eq` must not
-    /// call back into the same cache.
+    /// accompany every commit, but intermediate snapshots can coalesce.
+    /// As with [`Self::fetch_eq`], `T::eq` runs outside the cache lock.
     pub fn subscribe_eq<K, T, E, F>(
         &self,
         key: K,

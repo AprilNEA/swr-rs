@@ -115,8 +115,7 @@ fn refresh_lifecycle() {
     let out = m.subscribe(&k, ten);
     let sub_b = out.outcome.sub_id;
     let rf = refresh_timers(out.effects);
-    assert_eq!(rf.len(), 1);
-    assert_eq!(rf[0].0, m.now + Duration::from_secs(5), "min interval wins");
+    assert!(rf.is_empty(), "unchanged minimum keeps its pending timer");
 
     let out = m.unsubscribe(&k, sub_a);
     let rf = refresh_timers(out.effects);
@@ -189,6 +188,34 @@ fn broadcast_targets() {
         m.snapshot(&kd).inflight.is_some(),
         "stale active entry refetches"
     );
+}
+
+#[test]
+fn bulk_events_publish_once_per_key_even_when_invalidation_also_starts_a_fetch() {
+    let mut m = Machine::new();
+    m.inner.cancellation_policy = CancellationPolicy::CancelWhenUnused;
+    let keys: Vec<_> = (0..128_u64)
+        .map(|n| QueryKey::new::<u32, String>(("group", n)))
+        .collect();
+    for k in &keys {
+        m.subscribe(k, QueryOptions::default());
+        m.commit_ok(k, 1, 1);
+    }
+    m.advance(Duration::from_secs(5));
+    for event in [
+        Event::Broadcast {
+            ev: SwrEvent::Online,
+        },
+        Event::Invalidate(Invalidation::Prefix(vec![Segment::Str("group".into())])),
+    ] {
+        let before: Vec<_> = keys.iter().map(|k| m.snapshot(k).version).collect();
+        let out = m.handle(event);
+        assert_eq!(notify_count(&out.effects), keys.len());
+        assert_eq!(start_fetch_seqs(&out.effects).len(), keys.len());
+        for (k, mut version) in keys.iter().zip(before) {
+            assert_eq!(m.snapshot(k).version, version.advance());
+        }
+    }
 }
 
 /// Focus revalidation is throttled per entry; online events and
@@ -319,8 +346,8 @@ fn cross_incarnation_commit_is_fenced() {
 
     // The old incarnation's flight commits with the aliasing seq: fenced.
     for result in [Ok(val(111)), Err(err("late failure"))] {
-        let out = m.handle(Event::Commit {
-            flight: Flight {
+        let out = m.finish(
+            Flight {
                 entry: EntryId {
                     key: k.clone(),
                     incarnation: old_incarnation,
@@ -328,7 +355,7 @@ fn cross_incarnation_commit_is_fenced() {
                 seq: Sequence(1),
             },
             result,
-        });
+        );
         assert!(out.effects.is_empty(), "cross-incarnation commit dropped");
         assert_eq!(m.data_u32(&k), None, "stale value must not land");
         assert!(m.snapshot(&k).error.is_none());
@@ -353,6 +380,7 @@ fn overflowing_refresh_deadline_revokes_previous_timer() {
             ..QueryOptions::immutable()
         },
     );
+    let (at, token) = refresh_timers(poll.effects).pop().unwrap();
     let slow = m.subscribe(
         &k,
         QueryOptions {
@@ -360,10 +388,109 @@ fn overflowing_refresh_deadline_revokes_previous_timer() {
             ..QueryOptions::immutable()
         },
     );
-    let (at, token) = refresh_timers(slow.effects).pop().unwrap();
+    assert!(refresh_timers(slow.effects).is_empty());
     let out = m.unsubscribe(&k, poll.outcome.sub_id);
     assert!(refresh_timers(out.effects).is_empty());
     m.now = at;
     assert!(m.handle(Event::TimerFired(token)).effects.is_empty());
     assert!(m.snapshot(&k).inflight.is_none());
+}
+
+/// Faster subscriber churn must not revoke a wake that is already due.
+#[test]
+fn due_refresh_survives_faster_churn_and_fences_duplicate_callbacks() {
+    let mut m = Machine::new();
+    let k = key("due");
+    m.mutate_set(&k, 7);
+    let resident = m.subscribe(
+        &k,
+        QueryOptions {
+            refresh_interval: Some(Duration::from_secs(5)),
+            ..QueryOptions::immutable()
+        },
+    );
+    let (_, token) = refresh_timers(resident.effects).pop().unwrap();
+    m.advance(Duration::from_secs(6));
+    for seconds in [1, 2, 3, 4] {
+        let fast = m.subscribe(
+            &k,
+            QueryOptions {
+                refresh_interval: Some(Duration::from_secs(seconds)),
+                ..QueryOptions::immutable()
+            },
+        );
+        assert!(refresh_timers(fast.effects).is_empty());
+        let out = m.unsubscribe(&k, fast.outcome.sub_id);
+        assert!(refresh_timers(out.effects).is_empty());
+    }
+    let duplicate = TimerToken {
+        entry: token.entry.clone(),
+        kind: match &token.kind {
+            TimerKind::Refresh(generation) => TimerKind::Refresh(*generation),
+            TimerKind::Gc(_) => panic!("expected refresh token"),
+        },
+    };
+    let out = m.handle(Event::TimerFired(duplicate));
+    assert_eq!(start_fetch_seqs(&out.effects).len(), 1);
+    let (next, _) = refresh_timers(out.effects).pop().unwrap();
+    assert_eq!(next, m.now + Duration::from_secs(5));
+    assert!(m.handle(Event::TimerFired(token)).effects.is_empty());
+}
+
+/// Interval changes use the original anchor, including an overdue shortening.
+#[test]
+fn refresh_changes_recompute_from_the_anchor_not_subscription_time() {
+    let mut m = Machine::new();
+    let k = key("anchor");
+    m.mutate_set(&k, 7);
+    let anchor = m.now;
+    let resident = m.subscribe(
+        &k,
+        QueryOptions {
+            refresh_interval: Some(Duration::from_secs(10)),
+            ..QueryOptions::immutable()
+        },
+    );
+    let (_, old) = refresh_timers(resident.effects).pop().unwrap();
+    m.advance(Duration::from_secs(6));
+    let fast = m.subscribe(
+        &k,
+        QueryOptions {
+            refresh_interval: Some(Duration::from_secs(5)),
+            ..QueryOptions::immutable()
+        },
+    );
+    let (at, due) = refresh_timers(fast.effects).pop().unwrap();
+    assert_eq!(at, anchor + Duration::from_secs(5));
+    assert!(m.handle(Event::TimerFired(old)).effects.is_empty());
+    let out = m.handle(Event::TimerFired(due));
+    assert_eq!(start_fetch_seqs(&out.effects).len(), 1);
+}
+
+/// An accepted completion restarts polling, while rejected commits do not.
+#[test]
+fn only_valid_completions_restart_refresh() {
+    for success in [false, true] {
+        let mut m = Machine::new();
+        let k = key("completion");
+        let out = m.subscribe(
+            &k,
+            QueryOptions {
+                refresh_interval: Some(Duration::from_secs(5)),
+                ..QueryOptions::immutable()
+            },
+        );
+        let (_, old) = refresh_timers(out.effects).pop().unwrap();
+        m.advance(Duration::from_secs(2));
+        assert!(m.commit_ok(&k, 99, 0).effects.is_empty());
+        let out = if success {
+            m.commit_ok(&k, 1, 7)
+        } else {
+            m.commit_err(&k, 1, "failed")
+        };
+        let (at, _) = refresh_timers(out.effects).pop().unwrap();
+        assert_eq!(at, m.now + Duration::from_secs(5));
+        m.advance(Duration::from_secs(3));
+        assert!(m.handle(Event::TimerFired(old)).effects.is_empty());
+    }
 }

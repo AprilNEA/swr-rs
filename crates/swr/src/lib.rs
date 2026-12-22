@@ -16,7 +16,7 @@
 //! A GPUI app that brings no tokio disables the defaults:
 //!
 //! ```toml
-//! swr = { version = "0.2.1", default-features = false, features = ["gpui"] }
+//! swr = { version = "0.3.0", default-features = false, features = ["gpui"] }
 //! ```
 //!
 //! and builds its client with `swr::gpui::client(cx)`. To supply your own
@@ -27,11 +27,12 @@
 //! The adapters expose the same API shape, but their GPUI entities and contexts
 //! are distinct types. Neither feature changes the other's meaning.
 //!
+//! In a native Tokio application:
+//!
 //! ```
+//! # #[cfg(all(feature = "tokio", not(target_arch = "wasm32")))]
 //! # #[tokio::main(flavor = "current_thread")]
 //! # async fn main() {
-//! # #[cfg(feature = "tokio")]
-//! # {
 //! use swr::ReadPolicy;
 //!
 //! let client = swr::client();
@@ -45,7 +46,37 @@
 //!     .unwrap();
 //! assert_eq!(greeting.as_str(), "hello #1");
 //! # }
+//! # #[cfg(not(all(feature = "tokio", not(target_arch = "wasm32"))))]
+//! # fn main() {}
+//! ```
+//!
+//! In a browser application, enable `web` (included in the defaults) and run
+//! this async code on the browser event loop, not a Tokio runtime. Keep the
+//! client and event source alive for the application's lifetime; dropping the
+//! event source detaches focus and reconnect listeners. HTTP integrations above
+//! are native-only; browser loaders can use the browser's Fetch API instead.
+//!
+//! ```no_run
+//! # #[cfg(all(feature = "web", target_arch = "wasm32"))]
+//! # async fn browser_example() {
+//! use swr::{ReadPolicy, WebEventSource};
+//!
+//! let client = swr::client();
+//! let events = WebEventSource::attach(&client);
+//! let greeting = client
+//!     .fetch(
+//!         ("greeting", 1u64),
+//!         |(_, id): (&str, u64)| async move { Ok::<String, String>(format!("hello #{id}")) },
+//!         ReadPolicy::StaleWhileRevalidate,
+//!     )
+//!     .await
+//!     .unwrap();
+//! assert_eq!(greeting.as_str(), "hello #1");
+//! // Store both in application state after the initial load.
+//! let application_state = (client, events);
+//! # let _ = application_state;
 //! # }
+//! # fn main() {}
 //! ```
 
 #[cfg(any(

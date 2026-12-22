@@ -86,7 +86,10 @@ impl WebEventSource {
 
 impl Drop for WebEventSource {
     fn drop(&mut self) {
-        REGISTRY.with(|registry| registry.borrow_mut().detach(self.id));
+        // Cached values can own other event sources. Release the registry
+        // borrow before destroying either a client or the DOM listeners.
+        let detached = REGISTRY.with(|registry| registry.borrow_mut().detach(self.id));
+        drop(detached);
     }
 }
 
@@ -113,11 +116,18 @@ impl Registry {
         WebEventSource { id }
     }
 
-    fn detach(&mut self, id: u64) {
-        self.clients.retain(|(client_id, _)| *client_id != id);
-        if self.clients.is_empty() {
-            self.listeners = None;
-        }
+    fn detach(&mut self, id: u64) -> (Option<SwrClient>, Option<Vec<EventListener>>) {
+        let client = self
+            .clients
+            .iter()
+            .position(|(client_id, _)| *client_id == id)
+            .map(|index| self.clients.swap_remove(index).1);
+        let listeners = if self.clients.is_empty() {
+            self.listeners.take()
+        } else {
+            None
+        };
+        (client, listeners)
     }
 }
 

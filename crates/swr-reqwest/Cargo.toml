@@ -19,8 +19,9 @@ swr-core.workspace = true
 # dependency (feature unification applies it here too).
 reqwest = { version = "0.13.4", default-features = false, features = ["json"] }
 serde.workspace = true
+serde_json = "1"
 
 [dev-dependencies]
 serde = { workspace = true, features = ["derive"] }
 swr = { path = "../swr" }
-tokio = { workspace = true, default-features = true, features = ["rt", "macros", "net", "io-util", "time"] }
+tokio = { workspace = true, default-features = true, features = ["rt", "macros", "net", "io-util", "time", "sync"] }

@@ -12,12 +12,18 @@ doctests. To narrow the scope:
 cargo test --locked -p swr-core --lib
 cargo test --locked -p swr-core --test client
 cargo test --locked -p swr-core --test cancellation
+PROPTEST_CASES=1024 cargo test --locked -p swr-core
+cargo test --locked -p swr-core --test polling
 ```
 
 Keep tests that inspect private state or simulate forced eviction beside the
 implementation in `src/`. Public behavior belongs in `tests/`: the `client`
 target groups reads, subscriptions, mutations and retries, while `cancellation`
 controls individual requests to test what happens when consumers leave.
+`polling` uses a paused clock and checks progress under subscription churn.
+The model compares public observations against reference behavior; the
+state-machine properties also inject stale responses and interrupted tasks.
+Use the two HTTP suites with loopback TCP enabled, not a live public endpoint.
 
 The default `swr` dependency doesn't pull in a GUI. To test the workspace
 without any UI adapters, exclude them explicitly:
@@ -88,11 +94,12 @@ node tests/nsh-web/run.mjs
 
 Pass `--browser /path/to/chrome` to select a binary. The script starts a
 temporary loopback HTTP server and runs `nsh test --target web`. The Rust
-app uses NSH's real engine and HTTP API in every scenario. The server holds
-old responses until the test explicitly releases them. The last-unmount
-test waits for the server to see the unfinished response disconnect **before**
-closing the app. Platform tests skip the native Rust tests above; run both
-suites.
+app uses NSH's real engine in all six scenarios. Four use the HTTP API. The
+server holds old responses until the test releases them, and the last-unmount
+test requires the server to observe the disconnect **before** closing the
+app. Two use gated loaders to reproduce a same-key remount and cancellation
+before a queued load starts. Platform tests skip the native Rust tests above;
+run both suites.
 
 ## GPUI and the full workspace
 
@@ -131,8 +138,9 @@ official GPUI 0.3 dependency chain.
 
 Run `bash .github/scripts/check-packages.sh` with `jq` and the native platform
 toolchain installed. It checks all nine workspace package archives and builds and
-runs an isolated consumer in seven feature combinations: no features,
-`runtime`, `runtime,http`, `nsh`, `gpui-pre`, `gpui`, and `gpui,gpui-pre`.
+runs an isolated consumer in nine feature combinations: no features,
+`runtime`, `runtime,http`, `reqwest`, `ureq`, `nsh`, `gpui-pre`, `gpui`, and
+`gpui,gpui-pre`. The two individual HTTP cases do not enable default runtimes.
 The consumer's `runtime` and `http` features exercise the Tokio/Web runtime
 and HTTP packages; they are fixture features, not `swr` feature names.
 The script patches the extracted archives into the consumer to verify their

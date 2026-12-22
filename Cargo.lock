@@ -7340,7 +7340,7 @@ dependencies = [
 
 [[package]]
 name = "swr"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "swr-core",
  "swr-gpui",
@@ -7355,7 +7355,7 @@ dependencies = [
 
 [[package]]
 name = "swr-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "parking_lot",
  "proptest",
@@ -7365,7 +7365,7 @@ dependencies = [
 
 [[package]]
 name = "swr-gpui"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -7374,7 +7374,7 @@ dependencies = [
 
 [[package]]
 name = "swr-gpui-pre"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
@@ -7383,7 +7383,7 @@ dependencies = [
 
 [[package]]
 name = "swr-nsh"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "nsh-core",
  "nsh-engine",
@@ -7396,10 +7396,11 @@ dependencies = [
 
 [[package]]
 name = "swr-reqwest"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "reqwest",
  "serde",
+ "serde_json",
  "swr",
  "swr-core",
  "tokio",
@@ -7407,7 +7408,7 @@ dependencies = [
 
 [[package]]
 name = "swr-runtime-tokio"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "swr-core",
  "tokio",
@@ -7415,7 +7416,7 @@ dependencies = [
 
 [[package]]
 name = "swr-runtime-web"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "gloo-events",
  "gloo-timers",
@@ -7428,7 +7429,7 @@ dependencies = [
 
 [[package]]
 name = "swr-ureq"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "serde",
  "swr",

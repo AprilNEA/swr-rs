@@ -131,11 +131,7 @@ pub(crate) enum Event {
     },
     WaiterDropped(WaiterToken),
     /// Request another flight without adding background intent.
-    WaitPoke(EntryId),
-    Commit {
-        flight: Flight,
-        result: Result<ErasedValue, ErasedValue>,
-    },
+    WaitPoke(EntryId, super::SnapshotVersion),
     MutateSet {
         key: QueryKey,
         value: ErasedValue,
@@ -165,14 +161,18 @@ impl Command for Event {
                     ctx.mark_touched(&entry.key);
                 }
             }
-            Self::WaitPoke(entry) => {
-                if let Some(e) = inner.current_entry(&entry) {
+            Self::WaitPoke(entry, observed) => {
+                // A commit may still be between applying and publishing. A
+                // waiter observing an older snapshot must not restart it.
+                if let Some(e) = inner
+                    .current_entry(&entry)
+                    .filter(|e| e.snap_version == observed)
+                {
                     if e.start_fetch(&entry.key, Intent::Consumer, ctx).is_some() {
                         ctx.mark_touched(&entry.key);
                     }
                 }
             }
-            Self::Commit { flight, result } => inner.on_commit(&flight, result, ctx),
             Self::MutateSet { key, value } => inner.on_mutate_set(&key, value, ctx),
             Self::MutateEnd {
                 token,

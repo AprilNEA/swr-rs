@@ -8,7 +8,9 @@ result arrives. Concurrent reads of the same key share one request.
 
 ## Quick start
 
-Upgrading from 0.1.x? See the [0.2 migration guide](https://github.com/AprilNEA/swr-rs/blob/master/docs/migration-0.2.md).
+Upgrading? Read the [0.3 migration guide](https://github.com/AprilNEA/swr-rs/blob/master/docs/migration-0.3.md)
+for interrupted reads, polling and HTTP limits. From 0.1.x, start with the
+[0.2 migration guide](https://github.com/AprilNEA/swr-rs/blob/master/docs/migration-0.2.md).
 
 For a native Tokio app, add these dependencies to `Cargo.toml`. To test a
 local checkout instead, replace the `swr` line with
@@ -16,7 +18,7 @@ local checkout instead, replace the `swr` line with
 
 ```toml
 [dependencies]
-swr = "0.2.1"
+swr = "0.3.0"
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 

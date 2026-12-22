@@ -13,11 +13,23 @@
 //!   staleness, GC, and refresh deterministically under `#[gpui::test]`.
 //! - [`Query`]: binds a [`QueryHandle`] to GPUI. An [`Entity`] holds the
 //!   latest [`QueryState`]; a foreground watcher task keeps it fresh and
-//!   calls `cx.notify()` on every change, so views observe a query exactly
+//!   calls `cx.notify()` when applying a snapshot, so views observe a query
 //!   like any other entity ([`gpui::App::observe`]) and read it lock-free
 //!   during render.
 //!
-//! ```ignore
+//! Updates can coalesce: observers receive the latest snapshot, not an event
+//! for every intermediate state. Keep the originating client alive.
+//!
+//! ```no_run
+//! use gpui::{Context, Window, div, prelude::*};
+//! use swr_core::{QueryOptions, SwrClient};
+//! use swr_gpui::Query;
+//! type Status = String;
+//! type ApiError = String;
+//! async fn fetch_status(_: (&'static str,)) -> Result<Status, ApiError> {
+//!     Ok("all systems nominal".into())
+//! }
+//!
 //! struct StatusView { query: Query<Status, ApiError>, _client: SwrClient }
 //!
 //! impl StatusView {
@@ -102,11 +114,17 @@ pub fn client(cx: &App) -> SwrClient {
 /// A query bound to GPUI.
 ///
 /// The latest [`QueryState`] lives in an [`Entity`]; a foreground watcher
-/// task applies every change and calls `cx.notify()`, so any view can
+/// task applies the latest snapshot and calls `cx.notify()`, so any view can
 /// `cx.observe(query.state(), ...)` and read the state during render.
+/// Watch updates and GPUI notifications can coalesce; intermediate states
+/// are not guaranteed to reach observers.
 ///
 /// Dropping the `Query` cancels the watcher, which drops the underlying
 /// [`QueryHandle`] and unsubscribes (the entry then follows normal GC).
+/// Keeping a clone of [`Query::state`] does not keep the subscription alive.
+/// Pending reads continue by default. Opt into
+/// [`swr_core::CancellationPolicy::CancelWhenUnused`] on the client to cancel
+/// a shared read when its last consumer leaves.
 #[must_use = "dropping the query cancels its watcher and unsubscribes from the query"]
 pub struct Query<T: 'static, E: 'static> {
     state: Entity<QueryState<T, E>>,

@@ -4,10 +4,10 @@ use std::time::Duration;
 
 use super::activity::Intent;
 use super::{
-    Activity, EntryCore, Flight, Inner, ReadOutcome, Registration, Subscription, SubscriptionId,
+    Activity, EntryCore, Inner, ReadOutcome, Registration, Subscription, SubscriptionId,
     Transition, WaiterToken,
 };
-use crate::erased::{ErasedCompare, ErasedFetcher, ErasedValue};
+use crate::erased::{ErasedCompare, ErasedFetcher};
 use crate::{CancellationPolicy, QueryKey, ReadPolicy, RevalidateOutcome, Snapshot};
 
 impl EntryCore {
@@ -125,7 +125,9 @@ impl Inner {
                 ctx.retired.compare = compare;
             }
             e.opts.last_touch_gc_time = Some(opts.gc_time);
-            ctx.mark_touched(&key);
+            // No more state changes on this path. Apply the normal post-rule
+            // in place instead of allocating a key list and looking it up again.
+            e.after_touch(&key, self.defaults.gc_time, ctx);
             return ReadOutcome::Ready(e.snapshot_now());
         }
         let e = self.entry_or_create(&key);
@@ -163,7 +165,7 @@ impl Inner {
         e.register(fetcher, compare, ctx);
         e.opts.last_touch_gc_time = Some(opts.gc_time);
         let stale_time = opts.stale_time;
-        e.opts.subs.insert(sub_id, opts);
+        e.opts.subscribe(sub_id, opts);
         e.gc_gen.advance();
         ctx.mark_refresh_changed(&key);
         if e.is_stale(stale_time, ctx.now) {
@@ -184,44 +186,10 @@ impl Inner {
         let Some(e) = self.entries.get_mut(key) else {
             return;
         };
-        if e.opts.subs.remove(&sub_id).is_none() {
+        if !e.opts.unsubscribe(sub_id) {
             return;
         }
         ctx.mark_touched(key);
-        ctx.mark_refresh_changed(key);
-    }
-
-    pub(super) fn on_commit(
-        &mut self,
-        flight: &Flight,
-        result: Result<ErasedValue, ErasedValue>,
-        ctx: &mut Transition,
-    ) {
-        let Some(e) = self
-            .current_entry(&flight.entry)
-            .filter(|e| e.inflight() == Some(flight.seq))
-        else {
-            let (Ok(value) | Err(value)) = result;
-            ctx.retired.values.push(value);
-            return;
-        };
-        // Starting a request does not make an invalidated value fresh.
-        let still_invalid = result.is_err() && e.is_invalidated();
-        match result {
-            Ok(value) => e.content.commit(value, flight.seq, ctx, e.compare.as_ref()),
-            Err(error) => e.content.fail_fetch(error, flight.seq, ctx),
-        }
-        e.replace_activity(
-            if still_invalid {
-                Activity::Invalidated
-            } else {
-                Activity::Idle
-            },
-            ctx,
-        );
-        let key = &flight.entry.key;
-        ctx.mark_touched(key);
-        ctx.mark_notify(key);
         ctx.mark_refresh_changed(key);
     }
 }

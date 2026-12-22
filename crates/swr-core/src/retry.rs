@@ -25,7 +25,8 @@ type RetryPredicate<E> = Arc<dyn Fn(&E) -> bool>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetryPolicy {
     /// Base interval (SWR `errorRetryInterval`). The n-th retry waits
-    /// `interval << min(n, 8)`. Default: 5 seconds.
+    /// `interval << min(n, 8)`. Default: 5 seconds. If the deadline cannot
+    /// be represented, the current error is returned without another attempt.
     pub interval: Duration,
     /// Maximum number of retries after the first attempt (SWR
     /// `errorRetryCount`); `None` retries forever. Default: `Some(3)`.
@@ -115,20 +116,20 @@ where
             loop {
                 // The match ends before the backoff sleep so the error (and
                 // the attempt's result) is never held across the await.
-                match inner.fetch(key.clone()).await {
+                let deadline = match inner.fetch(key.clone()).await {
                     Ok(value) => return Ok(value),
                     Err(error) => {
-                        attempt += 1;
-                        let exhausted = policy.max_retries.is_some_and(|max| attempt > max);
+                        let exhausted = policy.max_retries.is_some_and(|max| attempt >= max);
                         if exhausted || !predicate(&error) {
                             return Err(error);
                         }
+                        attempt = attempt.saturating_add(1);
+                        let Some(at) = runtime.now().checked_add(policy.delay(attempt)) else {
+                            return Err(error);
+                        };
+                        at
                     }
-                }
-                let deadline = runtime
-                    .now()
-                    .checked_add(policy.delay(attempt))
-                    .expect("retry deadline representable");
+                };
                 runtime.sleep_until(deadline).await;
             }
         })

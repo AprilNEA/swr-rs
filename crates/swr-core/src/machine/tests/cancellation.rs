@@ -127,7 +127,8 @@ fn old_waiter_cannot_poke_a_rebuilt_entry() {
     drop(m.inner.remove_entry_for_test(&k));
     m.mutate_set(&k, 7);
     m.read(&k, ReadPolicy::CacheOnly);
-    assert!(m.handle(Event::WaitPoke(entry)).effects.is_empty());
+    let version = m.snapshot(&k).version;
+    assert!(m.handle(Event::WaitPoke(entry, version)).effects.is_empty());
     assert!(m.snapshot(&k).inflight.is_none());
     assert_eq!(m.data_u32(&k), Some(7));
 }

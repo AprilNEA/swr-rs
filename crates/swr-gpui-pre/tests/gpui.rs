@@ -228,3 +228,232 @@ async fn query_reports_inflight_missing_fetcher_and_closed_client(cx: &mut TestA
     assert_eq!(pending.revalidate(), RevalidateOutcome::ClientGone);
     assert_eq!(observer.revalidate(), RevalidateOutcome::ClientGone);
 }
+
+#[gpui::test]
+async fn observe_receives_latest_state_and_failed_refresh(cx: &mut TestAppContext) {
+    let client = cx.update(|cx| swr_gpui_pre::client(cx));
+    client.set::<_, u32, String>("observed", 1);
+    let query = cx.update(|cx| {
+        Query::from_handle(
+            client.subscribe(
+                "observed",
+                |_: &'static str| std::future::ready(Err::<u32, String>("offline".into())),
+                QueryOptions::default(),
+            ),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _observer = cx.update(|cx| {
+        let seen = seen.clone();
+        cx.observe(query.state(), move |entity, cx| {
+            let state = entity.read(cx);
+            seen.lock().unwrap().push((
+                state.data.as_deref().copied(),
+                state.error.as_deref().cloned(),
+                state.is_validating,
+            ));
+        })
+    });
+
+    // Do not poll between writes: intermediate snapshots may coalesce.
+    for value in 2..=100 {
+        client.set::<_, u32, String>("observed", value);
+    }
+    cx.run_until_parked();
+    assert_eq!(seen.lock().unwrap().last(), Some(&(Some(100), None, false)));
+    cx.update(|cx| assert_eq!(query.read(cx).data.as_deref(), Some(&100)));
+
+    assert_eq!(query.revalidate(), RevalidateOutcome::Started);
+    cx.run_until_parked();
+    assert_eq!(
+        seen.lock().unwrap().last(),
+        Some(&(Some(100), Some("offline".into()), false))
+    );
+}
+
+#[derive(Default)]
+struct Gate {
+    value: std::sync::Mutex<Option<u32>>,
+    waker: std::sync::Mutex<Option<std::task::Waker>>,
+    started: AtomicU32,
+    dropped: AtomicU32,
+}
+
+impl Gate {
+    fn release(&self, value: u32) {
+        *self.value.lock().unwrap() = Some(value);
+        if let Some(waker) = self.waker.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
+}
+
+struct GatedRead(Arc<Gate>);
+
+impl std::future::Future for GatedRead {
+    type Output = Result<u32, String>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        *self.0.waker.lock().unwrap() = Some(cx.waker().clone());
+        match *self.0.value.lock().unwrap() {
+            Some(value) => std::task::Poll::Ready(Ok(value)),
+            None => std::task::Poll::Pending,
+        }
+    }
+}
+
+impl Drop for GatedRead {
+    fn drop(&mut self) {
+        self.0.dropped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn gated_query(
+    cx: &mut TestAppContext,
+    client: &SwrClient,
+    gate: &Arc<Gate>,
+) -> Query<u32, String> {
+    let gate = gate.clone();
+    cx.update(|cx| {
+        Query::from_handle(
+            client.subscribe(
+                "gated",
+                move |_: &'static str| {
+                    gate.started.fetch_add(1, Ordering::SeqCst);
+                    GatedRead(gate.clone())
+                },
+                QueryOptions::default(),
+            ),
+            cx,
+        )
+    })
+}
+
+#[gpui::test]
+async fn last_pending_query_cancels_even_with_retained_state_and_can_resubscribe(
+    cx: &mut TestAppContext,
+) {
+    let client = SwrClient::builder()
+        .cancellation_policy(swr_core::CancellationPolicy::CancelWhenUnused)
+        .build(Arc::new(GpuiRuntime::from(cx.executor())));
+    let old = Arc::new(Gate::default());
+    let first = gated_query(cx, &client, &old);
+    let second = gated_query(cx, &client, &old);
+    cx.run_until_parked();
+    assert_eq!(old.started.load(Ordering::SeqCst), 1, "shared flight");
+    let retained = second.state().clone();
+    let notifications = Arc::new(AtomicU32::new(0));
+    let _observer = cx.update(|cx| {
+        let notifications = notifications.clone();
+        cx.observe(&retained, move |_, _| {
+            notifications.fetch_add(1, Ordering::SeqCst);
+        })
+    });
+    drop(first);
+    cx.run_until_parked();
+    assert_eq!(
+        old.dropped.load(Ordering::SeqCst),
+        0,
+        "one consumer remains"
+    );
+    drop(second);
+    cx.run_until_parked();
+    assert_eq!(
+        old.dropped.load(Ordering::SeqCst),
+        1,
+        "last consumer cancels"
+    );
+    assert!(
+        !client
+            .peek::<_, u32, String>("gated")
+            .unwrap()
+            .is_validating
+    );
+    let before = notifications.load(Ordering::SeqCst);
+
+    let fresh = Arc::new(Gate::default());
+    let replacement = gated_query(cx, &client, &fresh);
+    cx.run_until_parked();
+    assert_eq!(fresh.started.load(Ordering::SeqCst), 1);
+    old.release(7);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(replacement.read(cx).data.is_none());
+        assert!(replacement.read(cx).is_validating);
+    });
+    fresh.release(42);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(replacement.read(cx).data.as_deref(), Some(&42));
+        assert!(!replacement.read(cx).is_validating);
+        assert_eq!(retained.read(cx).data.as_deref(), None);
+    });
+    assert_eq!(notifications.load(Ordering::SeqCst), before);
+    assert_eq!(
+        client
+            .peek::<_, u32, String>("gated")
+            .unwrap()
+            .data
+            .as_deref(),
+        Some(&42)
+    );
+}
+
+#[gpui::test]
+async fn dropping_before_watcher_poll_unsubscribes(cx: &mut TestAppContext) {
+    let client = SwrClient::builder()
+        .cancellation_policy(swr_core::CancellationPolicy::CancelWhenUnused)
+        .build(Arc::new(GpuiRuntime::from(cx.executor())));
+    let gate = Arc::new(Gate::default());
+    let query = gated_query(cx, &client, &gate);
+    let retained = query.state().clone();
+    let notifications = Arc::new(AtomicU32::new(0));
+    let _observer = cx.update(|cx| {
+        let notifications = notifications.clone();
+        cx.observe(&retained, move |_, _| {
+            notifications.fetch_add(1, Ordering::SeqCst);
+        })
+    });
+    drop(query);
+    cx.run_until_parked();
+    assert!(
+        !client
+            .peek::<_, u32, String>("gated")
+            .unwrap()
+            .is_validating
+    );
+    client.set::<_, u32, String>("gated", 99);
+    cx.run_until_parked();
+    assert_eq!(notifications.load(Ordering::SeqCst), 0);
+    cx.update(|cx| assert_eq!(retained.read(cx).data.as_deref(), None));
+}
+
+#[gpui::test]
+async fn default_policy_finishes_pending_read_after_query_drop(cx: &mut TestAppContext) {
+    let client = cx.update(|cx| swr_gpui_pre::client(cx));
+    let gate = Arc::new(Gate::default());
+    let query = gated_query(cx, &client, &gate);
+    cx.run_until_parked();
+    assert_eq!(gate.started.load(Ordering::SeqCst), 1);
+    let retained = query.state().clone();
+    drop(query);
+    cx.run_until_parked();
+    assert_eq!(gate.dropped.load(Ordering::SeqCst), 0);
+    gate.release(9);
+    cx.run_until_parked();
+    assert_eq!(gate.dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        client
+            .peek::<_, u32, String>("gated")
+            .unwrap()
+            .data
+            .as_deref(),
+        Some(&9)
+    );
+    cx.update(|cx| assert_eq!(retained.read(cx).data.as_deref(), None));
+}

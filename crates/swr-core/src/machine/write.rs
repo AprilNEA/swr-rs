@@ -126,7 +126,7 @@ impl MutationBatch {
                     self.read = None;
                     self.invalidation = None;
                 }
-                content.commit(value, seq.advance(), ctx, None);
+                content.commit(value, seq.advance(), ctx, false);
             }
             MutationResult::Write(CacheWrite::KeepCommitted) => content.set_overlay(None, ctx),
             MutationResult::Write(CacheWrite::Invalidate) => {
@@ -191,7 +191,7 @@ impl Inner {
         } else {
             e.replace_activity(Activity::Idle, ctx);
         }
-        e.content.commit(value, e.seq.advance(), ctx, None);
+        e.content.commit(value, e.seq.advance(), ctx, false);
         ctx.mark_touched(key);
         ctx.mark_notify(key);
     }

@@ -105,3 +105,38 @@ async fn retry_if_skips_non_retryable_errors() {
     assert!(result.is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 1, "no retry for fatal errors");
 }
+
+#[tokio::test(start_paused = true)]
+async fn unrepresentable_backoff_returns_the_error_and_releases_the_key() {
+    let client = client();
+    let retry = Retry::new(
+        Arc::new(TestRuntime),
+        |_| async { Err::<u32, _>("retry later") },
+        RetryPolicy {
+            interval: Duration::MAX,
+            max_retries: Some(1),
+        },
+    );
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        client.fetch("k", retry, ReadPolicy::EnsureFresh),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result,Err(FetchError::Fetch(e)) if *e=="retry later"));
+    assert!(
+        !client
+            .peek::<_, u32, &'static str>("k")
+            .unwrap()
+            .is_validating
+    );
+    let next = client
+        .fetch(
+            "k",
+            |_| async { Ok::<u32, &'static str>(3) },
+            ReadPolicy::EnsureFresh,
+        )
+        .await
+        .unwrap();
+    assert_eq!(*next, 3);
+}

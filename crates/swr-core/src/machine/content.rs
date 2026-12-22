@@ -2,7 +2,7 @@
 //! Only committed data carries a timestamp; only fetch failures wake readers.
 
 use super::{EntryCore, Sequence, Transition};
-use crate::erased::{ErasedCompare, ErasedValue};
+use crate::erased::ErasedValue;
 use crate::{Instant, Snapshot};
 
 struct Committed {
@@ -43,11 +43,11 @@ impl Content {
         value: ErasedValue,
         seq: Sequence,
         ctx: &mut Transition,
-        compare: Option<&ErasedCompare>,
+        reuse: bool,
     ) {
         let mut value = value;
         if let Some(old) = &mut self.committed {
-            if !compare.is_some_and(|equal| equal(&old.value, &value)) {
+            if !reuse {
                 std::mem::swap(&mut old.value, &mut value);
             }
             old.seq = seq;
@@ -107,6 +107,7 @@ impl EntryCore {
                 .as_ref()
                 .map_or(0, |data| data.seq.get()),
             error_seq,
+            interrupted_seq: self.interrupted.get(),
             inflight: self.inflight().map(Sequence::get),
             is_mutating: self.is_mutating(),
             updated_at: self.content.updated_at(),

@@ -1,6 +1,7 @@
 //! Downstream NSH component exercised by the Chrome tests, not a library API.
 use nsh_core::prelude::*;
-use swr::{CancellationPolicy, QueryOptions, SwrClient, nsh};
+use std::{cell::RefCell, rc::Rc};
+use swr::{CancellationPolicy, QueryOptions, RevalidateOutcome, SwrClient, nsh};
 
 // NSH also builds this crate natively to discover the root. On wasm neither
 // the data nor the error can accidentally acquire a Send or Sync requirement.
@@ -56,6 +57,14 @@ pub fn App() -> impl IntoElement {
     };
     view()
         .flex_1()
+        .child(when(
+            || nsh_core::storage::Storage::get_item("case").as_deref() == Some("remount"),
+            remount,
+        ))
+        .child(when(
+            || nsh_core::storage::Storage::get_item("case").as_deref() == Some("queue"),
+            queued_cancellation,
+        ))
         .child(text(move || session.get()))
         .child(text(move || format!("checks done {}", checked.get())))
         .child(text(move || {
@@ -154,4 +163,159 @@ pub fn App() -> impl IntoElement {
                     .child(panel("B", second))
             },
         ))
+}
+
+#[derive(Clone, Default)]
+struct Gate(Rc<RefCell<(bool, Option<std::task::Waker>)>>);
+
+impl Gate {
+    fn ready(&self) {
+        self.0.borrow_mut().0 = true;
+    }
+
+    fn release(&self) {
+        let mut state = self.0.borrow_mut();
+        state.0 = true;
+        if let Some(waker) = state.1.take() {
+            waker.wake();
+        }
+    }
+
+    async fn wait(self) {
+        std::future::poll_fn(move |cx| {
+            let mut state = self.0.borrow_mut();
+            if state.0 {
+                std::task::Poll::Ready(())
+            } else {
+                state.1 = Some(cx.waker().clone());
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+    }
+}
+
+struct LoadDrop(Signal<u32>);
+impl Drop for LoadDrop {
+    fn drop(&mut self) {
+        self.0.update(|n| *n += 1);
+    }
+}
+
+fn remount() -> impl IntoElement {
+    let cache = nsh::client_with(
+        SwrClient::builder().cancellation_policy(CancellationPolicy::CancelWhenUnused),
+    );
+    let visible = signal(true);
+    let started = signal(0_u32);
+    let finished = signal(0_u32);
+    let dropped = signal(0_u32);
+    let gates = Rc::new(RefCell::new(Vec::<Gate>::new()));
+    let releases = gates.clone();
+    let old_release = releases.clone();
+    let saved = stored(None::<nsh::Query<u32, ()>>);
+    let old = stored(None::<nsh::Query<u32, ()>>);
+    let load = nsh::owner_fetcher(
+        move |_: &'static str| {
+            started.update(|n| *n += 1);
+            let value = started.get_untracked();
+            let gate = Gate::default();
+            gates.borrow_mut().push(gate.clone());
+            let guard = LoadDrop(dropped);
+            async move {
+                let _guard = guard;
+                gate.wait().await;
+                finished.update(|n| *n += 1);
+                Ok(value)
+            }
+        },
+        || (),
+    );
+    view()
+        .child(text(move || {
+            format!(
+                "remount started {} finished {} dropped {}",
+                started.get(),
+                finished.get(),
+                dropped.get(),
+            )
+        }))
+        .child(when(
+            move || visible.get() && cache.get().is_some(),
+            move || {
+                let load = load.clone();
+                let query = cache
+                    .query(move |c| Some(c.subscribe("remount", load.clone(), Default::default())));
+                saved.replace(Some(query));
+                text(move || {
+                    let state = query.state().get();
+                    assert!(state.as_ref().is_none_or(|s| s.error.is_none()));
+                    let data = state.and_then(|s| s.data);
+                    assert_ne!(
+                        data.as_deref(),
+                        Some(&1),
+                        "obsolete reply reached the new view"
+                    );
+                    match data {
+                        Some(value) => format!("remount value {value}"),
+                        None => "remount loading".to_owned(),
+                    }
+                })
+            },
+        ))
+        .child(action("ready and unmount", move || {
+            // Make the reply ready without waking it; cancellation supplies the next wake.
+            old_release.borrow()[0].ready();
+            old.replace(saved.get());
+            visible.set(false);
+        }))
+        .child(action("remount", move || visible.set(true)))
+        .child(action("release remount", move || {
+            releases.borrow().last().unwrap().release();
+        }))
+        .child(action("refresh remount", move || {
+            assert_eq!(old.get().unwrap().revalidate(), RevalidateOutcome::NoEntry);
+            assert_eq!(
+                saved.get().unwrap().revalidate(),
+                RevalidateOutcome::Started
+            );
+        }))
+        .child(action("inspect remount", move || {
+            let snapshot = cache.get().unwrap().peek::<_, u32, ()>("remount").unwrap();
+            assert_eq!(snapshot.data.as_deref(), Some(&3));
+            assert!(!snapshot.is_validating);
+            assert!(snapshot.error.is_none());
+        }))
+}
+
+fn queued_cancellation() -> impl IntoElement {
+    use swr::Fetcher;
+    let constructed = signal(0_u32);
+    let result = signal(0_u32);
+    let load = nsh::owner_fetcher(
+        move |_: &'static str| {
+            constructed.update(|n| *n += 1);
+            async { Ok::<_, ()>(42_u32) }
+        },
+        || (),
+    );
+    view()
+        .child(text(move || {
+            format!(
+                "queue constructed {} result {}",
+                constructed.get(),
+                result.get()
+            )
+        }))
+        .child(action("queue cancellation", move || {
+            let obsolete = load.fetch("queue");
+            let current = load.fetch("queue");
+            // NSH polls the older receiver task first. Its newly spawned children
+            // run on the next pass, after this cancellation task.
+            spawn(async move {
+                assert_eq!(constructed.get_untracked(), 0);
+                drop(obsolete);
+                result.set(current.await.unwrap());
+            });
+        }))
 }

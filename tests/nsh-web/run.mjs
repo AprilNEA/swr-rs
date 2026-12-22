@@ -1,5 +1,5 @@
-// Node 22+. Every scenario uses Chrome's real HTTP transport. Hold responses
-// until the test releases them rather than racing against a timeout.
+// Node 22+. The four transport scenarios use Chrome's real HTTP stack.
+// The remount and queue scenarios use owner-scoped loaders without HTTP.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";

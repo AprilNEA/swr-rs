@@ -14,6 +14,9 @@ use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 
 wasm_bindgen_test_configure!(run_in_browser);
 
+#[path = "browser/lifecycle.rs"]
+mod lifecycle;
+
 fn always_stale() -> QueryOptions {
     QueryOptions {
         stale_time: Duration::ZERO,

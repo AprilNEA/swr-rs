@@ -24,6 +24,7 @@ pub struct Snapshot {
     pub is_optimistic: bool,
     /// Sequence of the latest failed fetch. Mutation errors never set this.
     pub error_seq: u64,
+    pub(crate) interrupted_seq: u64,
     /// Seq of the in-flight request, if any.
     pub inflight: Option<u64>,
     /// Whether an async mutation is in progress.
@@ -47,6 +48,7 @@ impl Snapshot {
             data_seq: 0,
             is_optimistic: false,
             error_seq: 0,
+            interrupted_seq: 0,
             inflight: None,
             is_mutating: false,
             updated_at: None,
