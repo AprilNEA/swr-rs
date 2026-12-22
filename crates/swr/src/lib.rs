@@ -16,7 +16,7 @@
 //! A GPUI app that brings no tokio disables the defaults:
 //!
 //! ```toml
-//! swr = { version = "0.2.0", default-features = false, features = ["gpui"] }
+//! swr = { version = "0.2.1", default-features = false, features = ["gpui"] }
 //! ```
 //!
 //! and builds its client with `swr::gpui::client(cx)`. To supply your own
@@ -94,7 +94,7 @@ pub use swr_gpui_pre as gpui_pre;
 #[cfg(feature = "nsh")]
 pub use swr_nsh as nsh;
 
-/// The default [`Runtime`] for this platform: [`TokioRuntime`] on native
+/// The default [`Runtime`] for this platform: `TokioRuntime` on native
 /// targets, `WebRuntime` on wasm32. Pass it to [`SwrClientBuilder::build`]
 /// when combining custom [`QueryOptions`] defaults with the platform runtime.
 ///

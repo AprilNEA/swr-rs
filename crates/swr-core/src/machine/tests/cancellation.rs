@@ -113,7 +113,7 @@ fn duplicate_unsubscribe_preserves_the_remaining_subscription() {
     assert!(
         last.effects
             .iter()
-            .any(|effect| matches!(effect, Effect::ReleaseFetchSignal(_)))
+            .any(|effect| matches!(effect, Effect::ReleaseSignal(_)))
     );
 }
 

@@ -13,8 +13,8 @@ use swr_core::{Instant, Runtime, RuntimeFuture, SwrClient, SwrEvent};
 
 /// [`Runtime`] backed by the browser event loop.
 ///
-/// `sleep_until` is implemented over `setTimeout`, so deadlines further out
-/// than `u32::MAX` milliseconds (~49.7 days) are not supported.
+/// `sleep_until` splits long waits into `setTimeout` calls of at most
+/// `i32::MAX` milliseconds, checking the deadline after each call.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WebRuntime;
 
@@ -38,9 +38,23 @@ impl Runtime for WebRuntime {
 
     fn sleep_until(&self, at: Instant) -> RuntimeFuture {
         Box::pin(async move {
-            // The delay is computed at poll time, not scheduling time.
-            let delay = at.saturating_duration_since(Instant::now());
-            gloo_timers::future::sleep(delay).await;
+            loop {
+                // Compute at poll time and recheck after every chunk: browser
+                // timers may fire early or be delayed by a suspended tab.
+                let remaining = at.saturating_duration_since(Instant::now());
+                let millis =
+                    remaining.as_millis() + u128::from(remaining.subsec_nanos() % 1_000_000 != 0);
+                // setTimeout accepts a signed 32-bit delay, even though gloo's
+                // API takes u32. Round up so fractional milliseconds cannot
+                // finish the wait before its deadline.
+                let millis = millis.min(i32::MAX as u128) as u32;
+                // Even expired deadlines yield once, preventing hot timer
+                // loops. Dropping this future cancels the current timeout.
+                gloo_timers::future::TimeoutFuture::new(millis).await;
+                if Instant::now() >= at {
+                    return;
+                }
+            }
         })
     }
 }

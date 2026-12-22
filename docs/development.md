@@ -50,6 +50,18 @@ CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
 wasm-pack test --headless --chrome crates/swr-runtime-web
 ```
 
+The smoke suite uses a controlled clock to test waits beyond the signed
+32-bit `setTimeout` limit, including 30-day GC and refresh intervals. It
+also runs a short GC test on the real event loop.
+
+`swr-runtime-web` has no native exports. To inspect the same API surface as
+docs.rs, build its Wasm documentation alongside the all-features facade:
+
+```sh
+RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps -p swr-runtime-web -p swr \
+  --all-features --target wasm32-unknown-unknown
+```
+
 ## Native Shell
 
 The [NSH adapter](nsh.md) requires Rust 1.97 or newer. Its headless tests
@@ -118,7 +130,7 @@ official GPUI 0.3 dependency chain.
 ## Packaging
 
 Run `bash .github/scripts/check-packages.sh` with `jq` and the native platform
-toolchain installed. It checks all nine 0.2.0 package archives and builds and
+toolchain installed. It checks all nine workspace package archives and builds and
 runs an isolated consumer in seven feature combinations: no features,
 `runtime`, `runtime,http`, `nsh`, `gpui-pre`, `gpui`, and `gpui,gpui-pre`.
 The consumer's `runtime` and `http` features exercise the Tokio/Web runtime

@@ -12,6 +12,9 @@ use swr_core::{
 use swr_runtime_web::WebRuntime;
 use wasm_bindgen_test::wasm_bindgen_test;
 
+#[path = "smoke/timers.rs"]
+mod timers;
+
 /// Short gc_time so no long-lived `setTimeout` outlives the test process.
 fn test_options() -> QueryOptions {
     QueryOptions {

@@ -2,10 +2,68 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use swr_core::{QueryOptions, SwrClient};
+use swr_core::{Instant, QueryOptions, Runtime, RuntimeFuture, SwrClient};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::common::{TestRuntime, client};
 use crate::counting_fetcher;
+
+struct TrackedTimers(mpsc::UnboundedSender<oneshot::Receiver<()>>);
+
+impl Runtime for TrackedTimers {
+    fn now(&self) -> Instant {
+        TestRuntime.now()
+    }
+
+    fn spawn(&self, future: RuntimeFuture) {
+        TestRuntime.spawn(future);
+    }
+
+    fn sleep_until(&self, _: Instant) -> RuntimeFuture {
+        let (guard, dropped) = oneshot::channel();
+        self.0.send(dropped).unwrap();
+        Box::pin(async move {
+            let _guard = guard;
+            std::future::pending().await
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn obsolete_sleeps_are_dropped_without_waiting_for_their_deadline() {
+    let (tx, mut timers) = mpsc::unbounded_channel();
+    let client = SwrClient::new(Arc::new(TrackedTimers(tx)));
+    let observe = |client: &SwrClient, secs| {
+        client.observe::<_, u32, String>(
+            "k",
+            QueryOptions {
+                refresh_interval: Some(Duration::from_secs(secs)),
+                ..QueryOptions::immutable()
+            },
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(1), async {
+        client.set::<_, u32, String>("k", 1);
+        let gc = timers.recv().await.unwrap();
+        let slow = observe(&client, 60);
+        assert!(gc.await.is_err());
+        let refresh = timers.recv().await.unwrap();
+        let fast = observe(&client, 30);
+        assert!(refresh.await.is_err());
+        let faster = timers.recv().await.unwrap();
+        drop((fast, slow));
+        assert!(faster.await.is_err());
+        let last_gc = timers.recv().await.unwrap();
+        drop(client);
+        assert!(last_gc.await.is_err());
+        assert!(
+            timers.is_empty(),
+            "do not register an already revoked timer"
+        );
+    })
+    .await
+    .unwrap();
+}
 
 #[tokio::test(start_paused = true)]
 async fn old_gc_timer_does_not_collect_recreated_entry() {

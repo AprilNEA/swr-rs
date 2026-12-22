@@ -294,8 +294,8 @@ proptest! {
                         assert_eq!(signal.is_some(), cancel);
                         pending.flights.push(flight);
                     }
-                    Effect::ScheduleTimer { token, at } => pending.timers.push((at, token)),
-                    Effect::Notify { .. } | Effect::ReleaseFetchSignal(_) => {}
+                    Effect::ScheduleTimer { token, at, .. } => pending.timers.push((at, token)),
+                    Effect::Notify { .. } | Effect::ReleaseSignal(_) => {}
                 }
             }
             pending.check(&m, &k);

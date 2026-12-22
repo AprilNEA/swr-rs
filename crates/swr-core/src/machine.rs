@@ -8,9 +8,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
-use crate::erased::{ErasedCompare, ErasedFetcher};
+use crate::erased::{ErasedCompare, ErasedFetcher, ErasedValue};
 use crate::key::QueryKey;
 use crate::options::QueryOptions;
 use crate::snapshot::Snapshot;
@@ -104,7 +104,9 @@ struct EntryCore {
     cancellation_policy: CancellationPolicy,
     waiters: usize,
     gc_gen: GcGeneration,
+    gc: Option<lifecycle::GcTimer>,
     refresh_gen: RefreshGeneration,
+    refresh_signal: Option<oneshot::Sender<()>>,
     /// Focus-triggered revalidation is suppressed until this instant
     /// (SWR's `focusThrottleInterval`). Re-armed on each accepted focus event.
     focus_blocked_until: Option<Instant>,
@@ -134,7 +136,9 @@ impl EntryCore {
             cancellation_policy,
             waiters: 0,
             gc_gen: GcGeneration::default(),
+            gc: None,
             refresh_gen: RefreshGeneration::default(),
+            refresh_signal: None,
             focus_blocked_until: None,
             fetcher: None,
             compare: None,
@@ -175,9 +179,22 @@ impl EntryCore {
     }
 }
 
+/// Dropping the last reference can run arbitrary user code, including a
+/// captured handle's `Unsubscribe`. Move ownership across the lock boundary
+/// even on a discarded result or a cache-only miss. A command replaces at
+/// most one registration or evicts one entry, but may displace several values.
+#[derive(Default)]
+pub(crate) struct Retired {
+    fetcher: Option<ErasedFetcher>,
+    compare: Option<ErasedCompare>,
+    entry: Option<Box<EntryCore>>,
+    values: Vec<ErasedValue>,
+}
+
 /// Per-`handle()` working set: effects plus ordered, deduplicated key marks.
 pub(crate) struct Transition {
     now: Instant,
+    retired: Retired,
     effects: Vec<Effect>,
     /// Keys needing a `Notify`; flushed as one merged send per key,
     /// after all `StartFetch` effects.
@@ -193,6 +210,7 @@ impl Transition {
     fn new(now: Instant) -> Self {
         Self {
             now,
+            retired: Retired::default(),
             effects: Vec::new(),
             notify: Vec::new(),
             touched: Vec::new(),
@@ -267,6 +285,7 @@ impl Inner {
         HandleOutput {
             outcome,
             effects: ctx.effects,
+            retired: ctx.retired,
         }
     }
 

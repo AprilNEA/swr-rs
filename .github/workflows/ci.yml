@@ -38,6 +38,13 @@ jobs:
         run: cargo doc --locked --no-deps -p swr-nsh -p swr --no-default-features --features swr/nsh
       - name: Check (wasm32)
         run: cargo check -p swr-core -p swr-runtime-web -p swr --target wasm32-unknown-unknown
+      - name: Check Web runtime and facade docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo doc --locked --no-deps -p swr-runtime-web -p swr --all-features --target wasm32-unknown-unknown
+          test -s target/wasm32-unknown-unknown/doc/swr_runtime_web/struct.WebRuntime.html
+          test -s target/wasm32-unknown-unknown/doc/swr_runtime_web/struct.WebEventSource.html
       - name: Clippy (wasm32)
         # Lib targets only for swr-core and swr: their dev-dependencies
         # (proptest, tokio) are native-only.
@@ -143,6 +150,7 @@ jobs:
             cargo test --locked -p swr --no-default-features --features "$features"
             cargo doc --locked -p swr --no-default-features --features "$features" --no-deps
           done
+          cargo doc --locked -p swr --all-features --no-deps
           cargo doc --locked -p swr-gpui -p swr-gpui-pre --no-deps
       - name: Package and isolated consumer smoke tests
         run: bash .github/scripts/check-packages.sh

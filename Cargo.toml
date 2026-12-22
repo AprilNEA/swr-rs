@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
@@ -32,11 +32,11 @@ undocumented_unsafe_blocks = "deny"
 serde = "1.0.229"
 tokio = { version = "1.53.1", default-features = false }
 
-swr-core = { path = "crates/swr-core", version = "0.2.0" }
-swr-gpui = { path = "crates/swr-gpui", version = "0.2.0" }
-swr-gpui-pre = { path = "crates/swr-gpui-pre", version = "0.2.0" }
-swr-nsh = { path = "crates/swr-nsh", version = "0.2.0" }
-swr-reqwest = { path = "crates/swr-reqwest", version = "0.2.0" }
-swr-runtime-tokio = { path = "crates/swr-runtime-tokio", version = "0.2.0" }
-swr-runtime-web = { path = "crates/swr-runtime-web", version = "0.2.0" }
-swr-ureq = { path = "crates/swr-ureq", version = "0.2.0" }
+swr-core = { path = "crates/swr-core", version = "0.2.1" }
+swr-gpui = { path = "crates/swr-gpui", version = "0.2.1" }
+swr-gpui-pre = { path = "crates/swr-gpui-pre", version = "0.2.1" }
+swr-nsh = { path = "crates/swr-nsh", version = "0.2.1" }
+swr-reqwest = { path = "crates/swr-reqwest", version = "0.2.1" }
+swr-runtime-tokio = { path = "crates/swr-runtime-tokio", version = "0.2.1" }
+swr-runtime-web = { path = "crates/swr-runtime-web", version = "0.2.1" }
+swr-ureq = { path = "crates/swr-ureq", version = "0.2.1" }

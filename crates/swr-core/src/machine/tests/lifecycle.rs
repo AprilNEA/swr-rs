@@ -1,5 +1,55 @@
 use super::*;
 
+#[test]
+fn gc_hits_reuse_one_wake_and_preserve_the_last_touch_deadline() {
+    let mut m = Machine::new();
+    let k = key("hot");
+    let (wake, token) = gc_timers(m.mutate_set(&k, 7).effects).pop().unwrap();
+    for _ in 0..100 {
+        m.advance(Duration::from_secs(1));
+        let hit = m.read(&k, ReadPolicy::CacheOnly);
+        assert!(ready_snapshot(&hit).data.is_some());
+        assert!(hit.effects.is_empty(), "a later deadline needs no new task");
+    }
+    let deadline = m.now + QueryOptions::default().gc_time;
+    m.now = wake;
+    let mut timers = gc_timers(m.handle(Event::TimerFired(token)).effects);
+    assert_eq!(m.data_u32(&k), Some(7));
+    assert_eq!(timers.len(), 1);
+    let (at, token) = timers.pop().unwrap();
+    assert_eq!(at, deadline, "wait only for the remaining time");
+    m.now = at;
+    m.handle(Event::TimerFired(token));
+    assert!(!m.inner.entries.contains_key(&k));
+}
+
+#[test]
+fn shorter_then_unbounded_gc_revokes_both_pending_wakes() {
+    let mut m = Machine::new();
+    let k = key("reschedule");
+    let (late, first) = gc_timers(m.mutate_set(&k, 7).effects).pop().unwrap();
+    let touch = |gc_time| Read {
+        policy: ReadPolicy::CacheOnly,
+        query: registration(
+            &k,
+            QueryOptions {
+                gc_time,
+                ..QueryOptions::default()
+            },
+        ),
+    };
+    let short = Duration::from_secs(5);
+    let (early, second) = gc_timers(m.handle(touch(short)).effects).pop().unwrap();
+    assert_eq!(early, m.now + short);
+    assert!(gc_timers(m.handle(touch(Duration::MAX)).effects).is_empty());
+    // Even a callback that beat cancellation cannot collect the entry.
+    for (at, token) in [(early, second), (late, first)] {
+        m.now = at;
+        assert!(m.handle(Event::TimerFired(token)).effects.is_empty());
+        assert_eq!(m.data_u32(&k), Some(7));
+    }
+}
+
 /// A new subscription bumps `gc_gen`, so the pending GC timer is ignored
 /// when it fires.
 #[test]

@@ -21,6 +21,7 @@ pub(crate) trait Command {
 pub(crate) struct HandleOutput<T = ()> {
     pub outcome: T,
     pub effects: Vec<Effect>,
+    pub retired: super::Retired,
 }
 
 /// What a read or subscription can register on the shared entry.
@@ -194,14 +195,18 @@ pub(crate) enum Effect {
     },
     /// A pending task observes channel closure and aborts; a completed task
     /// needs no message. Neither may be woken inside the state lock.
-    ReleaseFetchSignal(oneshot::Sender<()>),
+    ReleaseSignal(oneshot::Sender<()>),
     /// One merged snapshot per key, after all `StartFetch` effects.
     Notify {
         tx: Arc<watch::Sender<Snapshot>>,
         snapshot: Snapshot,
     },
     /// Return the same opaque token when the deadline expires.
-    ScheduleTimer { token: TimerToken, at: Instant },
+    ScheduleTimer {
+        token: TimerToken,
+        at: Instant,
+        cancel: oneshot::Receiver<()>,
+    },
 }
 
 impl std::fmt::Debug for Effect {
@@ -212,12 +217,12 @@ impl std::fmt::Debug for Effect {
                 .field("entry", &flight.entry)
                 .field("seq", &flight.seq)
                 .finish_non_exhaustive(),
-            Self::ReleaseFetchSignal(_) => f.write_str("ReleaseFetchSignal"),
+            Self::ReleaseSignal(_) => f.write_str("ReleaseSignal"),
             Self::Notify { snapshot, .. } => f
                 .debug_struct("Notify")
                 .field("snapshot", snapshot)
                 .finish_non_exhaustive(),
-            Self::ScheduleTimer { token, at } => f
+            Self::ScheduleTimer { token, at, .. } => f
                 .debug_struct("ScheduleTimer")
                 .field("token", token)
                 .field("at", at)

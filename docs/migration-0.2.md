@@ -6,13 +6,13 @@ how they construct queries.
 
 ## Update package versions together
 
-All nine workspace packages use 0.2.0: `swr`, `swr-core`, `swr-runtime-tokio`,
+All nine workspace packages share the same 0.2.x version: `swr`, `swr-core`, `swr-runtime-tokio`,
 `swr-runtime-web`, `swr-reqwest`, `swr-ureq`, `swr-gpui`, `swr-gpui-pre`, and
 `swr-nsh`. Update the facade and any direct `swr-*` dependencies together;
 otherwise Cargo can resolve separate core versions with incompatible types.
 The facade's feature names are unchanged.
 
-Change `swr = "0.1.7"` to `swr = "0.2.0"`; `cargo update` alone cannot cross
+Change `swr = "0.1.7"` to `swr = "0.2.1"`; `cargo update` alone cannot cross
 this version boundary. To test before publication, use local paths for all
 SWR packages. Keep your existing Tokio dependency. See the
 [README](../README.md#quick-start) for the full example and

@@ -1,7 +1,7 @@
 //! Committed data, the displayed overlay and the latest error are independent.
 //! Only committed data carries a timestamp; only fetch failures wake readers.
 
-use super::{EntryCore, Sequence};
+use super::{EntryCore, Sequence, Transition};
 use crate::erased::{ErasedCompare, ErasedValue};
 use crate::{Instant, Snapshot};
 
@@ -42,28 +42,48 @@ impl Content {
         &mut self,
         value: ErasedValue,
         seq: Sequence,
-        now: Instant,
+        ctx: &mut Transition,
         compare: Option<&ErasedCompare>,
     ) {
-        let value = match (&self.committed, compare) {
-            (Some(old), Some(equal)) if equal(&old.value, &value) => old.value.clone(),
-            _ => value,
-        };
-        self.committed = Some(Committed {
-            value,
-            seq,
-            updated_at: now,
-        });
-        self.optimistic = None;
-        self.failure = None;
+        let mut value = value;
+        if let Some(old) = &mut self.committed {
+            if !compare.is_some_and(|equal| equal(&old.value, &value)) {
+                std::mem::swap(&mut old.value, &mut value);
+            }
+            old.seq = seq;
+            old.updated_at = ctx.now;
+            ctx.retired.values.push(value);
+        } else {
+            self.committed = Some(Committed {
+                value,
+                seq,
+                updated_at: ctx.now,
+            });
+        }
+        self.set_overlay(None, ctx);
+        self.set_failure(None, ctx);
     }
 
-    pub(super) fn fail_fetch(&mut self, error: ErasedValue, seq: Sequence) {
-        self.failure = Some(Failure::Fetch { error, seq });
+    pub(super) fn set_overlay(&mut self, next: Option<ErasedValue>, ctx: &mut Transition) {
+        ctx.retired
+            .values
+            .extend(std::mem::replace(&mut self.optimistic, next));
     }
 
-    pub(super) fn fail_mutation(&mut self, error: ErasedValue) {
-        self.failure = Some(Failure::Mutation(error));
+    fn set_failure(&mut self, next: Option<Failure>, ctx: &mut Transition) {
+        if let Some(Failure::Fetch { error, .. } | Failure::Mutation(error)) =
+            std::mem::replace(&mut self.failure, next)
+        {
+            ctx.retired.values.push(error);
+        }
+    }
+
+    pub(super) fn fail_fetch(&mut self, error: ErasedValue, seq: Sequence, ctx: &mut Transition) {
+        self.set_failure(Some(Failure::Fetch { error, seq }), ctx);
+    }
+
+    pub(super) fn fail_mutation(&mut self, error: ErasedValue, ctx: &mut Transition) {
+        self.set_failure(Some(Failure::Mutation(error)), ctx);
     }
 }
 

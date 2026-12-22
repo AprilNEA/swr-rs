@@ -1,8 +1,59 @@
 //! Environment-triggered revalidation, unused reads, and timer generations.
 
+use tokio::sync::oneshot;
+
 use super::activity::Intent;
-use super::{Effect, Inner, TimerKind, TimerToken, Transition};
-use crate::SwrEvent;
+use super::{Effect, EntryCore, Inner, TimerKind, TimerToken, Transition};
+use crate::{Instant, QueryKey, SwrEvent};
+
+/// A cache hit can extend the lifetime without spawning another sleeper.
+/// Only an earlier deadline needs to replace the pending wake-up.
+pub(super) struct GcTimer {
+    wake_at: Instant,
+    deadline: Instant,
+    signal: oneshot::Sender<()>,
+}
+
+impl EntryCore {
+    fn schedule(
+        &self,
+        key: &QueryKey,
+        kind: TimerKind,
+        at: Instant,
+        ctx: &mut Transition,
+    ) -> oneshot::Sender<()> {
+        let (signal, cancel) = oneshot::channel();
+        ctx.effects.push(Effect::ScheduleTimer {
+            token: TimerToken {
+                entry: self.id(key),
+                kind,
+            },
+            at,
+            cancel,
+        });
+        signal
+    }
+
+    fn set_gc(&mut self, key: &QueryKey, deadline: Option<Instant>, ctx: &mut Transition) {
+        if let (Some(timer), Some(at)) = (&mut self.gc, deadline) {
+            if timer.wake_at <= at {
+                timer.deadline = at;
+                return;
+            }
+        }
+        if let Some(timer) = self.gc.take() {
+            ctx.effects.push(Effect::ReleaseSignal(timer.signal));
+        }
+        if let Some(at) = deadline {
+            let kind = TimerKind::Gc(self.gc_gen.advance());
+            self.gc = Some(GcTimer {
+                wake_at: at,
+                deadline: at,
+                signal: self.schedule(key, kind, at, ctx),
+            });
+        }
+    }
+}
 
 impl Inner {
     pub(super) fn on_broadcast(&mut self, ev: SwrEvent, ctx: &mut Transition) {
@@ -41,8 +92,16 @@ impl Inner {
         let key = &token.entry.key;
         match token.kind {
             TimerKind::Gc(generation) => {
-                if generation == e.gc_gen && e.is_quiescent() {
-                    self.entries.remove(key);
+                if generation != e.gc_gen || !e.is_quiescent() {
+                    return;
+                }
+                let Some(timer) = e.gc.take() else { return };
+                ctx.effects.push(Effect::ReleaseSignal(timer.signal));
+                if ctx.now < timer.deadline {
+                    // A hit moved the deadline. Do not start a new full GC period.
+                    e.set_gc(key, Some(timer.deadline), ctx);
+                } else {
+                    ctx.retired.entry = self.entries.remove(key).map(Box::new);
                 }
             }
             TimerKind::Refresh(generation) => {
@@ -69,35 +128,26 @@ impl Inner {
             if e.cancel_unused(ctx) {
                 ctx.mark_notify(&key);
             }
-            if e.is_quiescent() {
-                let kind = TimerKind::Gc(e.gc_gen.advance());
-                // An unrepresentable deadline means never collect.
-                if let Some(at) = now.checked_add(e.opts.gc_time(default_gc)) {
-                    ctx.effects.push(Effect::ScheduleTimer {
-                        token: TimerToken {
-                            entry: e.id(&key),
-                            kind,
-                        },
-                        at,
-                    });
-                }
-            }
+            // An unrepresentable deadline means never collect, even if the
+            // previous touch had scheduled a finite deadline.
+            let deadline = if e.is_quiescent() {
+                now.checked_add(e.opts.gc_time(default_gc))
+            } else {
+                None
+            };
+            e.set_gc(&key, deadline, ctx);
         }
-        for key in ctx.refresh_changed.drain(..) {
+        for key in std::mem::take(&mut ctx.refresh_changed) {
             let Some(e) = self.entries.get_mut(&key) else {
                 continue;
             };
-            // Invalidate the old schedule even if the last polling subscriber
-            // left other observers behind, or the new deadline overflows.
+            // Still fence a timer that raced cancellation and already woke.
             let kind = TimerKind::Refresh(e.refresh_gen.advance());
+            if let Some(signal) = e.refresh_signal.take() {
+                ctx.effects.push(Effect::ReleaseSignal(signal));
+            }
             if let Some(at) = e.opts.refresh_interval().and_then(|d| now.checked_add(d)) {
-                ctx.effects.push(Effect::ScheduleTimer {
-                    token: TimerToken {
-                        entry: e.id(&key),
-                        kind,
-                    },
-                    at,
-                });
+                e.refresh_signal = Some(e.schedule(&key, kind, at, ctx));
             }
         }
     }

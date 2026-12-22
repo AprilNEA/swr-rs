@@ -119,7 +119,7 @@ impl EntryCore {
             ..
         }) = std::mem::replace(&mut self.activity, next)
         {
-            ctx.effects.push(Effect::ReleaseFetchSignal(signal));
+            ctx.effects.push(Effect::ReleaseSignal(signal));
         }
     }
 }

@@ -11,12 +11,17 @@ use crate::erased::{ErasedCompare, ErasedFetcher, ErasedValue};
 use crate::{CancellationPolicy, QueryKey, ReadPolicy, RevalidateOutcome, Snapshot};
 
 impl EntryCore {
-    fn register(&mut self, fetcher: Option<ErasedFetcher>, compare: Option<ErasedCompare>) {
-        if fetcher.is_some() {
-            self.fetcher = fetcher;
+    fn register(
+        &mut self,
+        fetcher: Option<ErasedFetcher>,
+        compare: Option<ErasedCompare>,
+        ctx: &mut Transition,
+    ) {
+        if let Some(fetcher) = fetcher {
+            ctx.retired.fetcher = self.fetcher.replace(fetcher);
         }
-        if compare.is_some() {
-            self.compare = compare;
+        if let Some(compare) = compare {
+            ctx.retired.compare = self.compare.replace(compare);
         }
     }
 
@@ -108,18 +113,23 @@ impl Inner {
         } = query;
         if policy == ReadPolicy::CacheOnly {
             let Some(e) = self.entries.get_mut(&key) else {
+                ctx.retired.fetcher = fetcher;
+                ctx.retired.compare = compare;
                 return ReadOutcome::Ready(Snapshot::empty());
             };
             // A cache read must not redirect an existing subscription's I/O.
             if e.fetcher.is_none() {
-                e.register(fetcher, compare);
+                e.register(fetcher, compare, ctx);
+            } else {
+                ctx.retired.fetcher = fetcher;
+                ctx.retired.compare = compare;
             }
             e.opts.last_touch_gc_time = Some(opts.gc_time);
             ctx.mark_touched(&key);
             return ReadOutcome::Ready(e.snapshot_now());
         }
         let e = self.entry_or_create(&key);
-        e.register(fetcher, compare);
+        e.register(fetcher, compare, ctx);
         e.opts.last_touch_gc_time = Some(opts.gc_time);
         ctx.mark_touched(&key);
 
@@ -150,7 +160,7 @@ impl Inner {
         let sub_id = self.next_sub_id.advance();
         let e = self.entry_or_create(&key);
         ctx.mark_touched(&key);
-        e.register(fetcher, compare);
+        e.register(fetcher, compare, ctx);
         e.opts.last_touch_gc_time = Some(opts.gc_time);
         let stale_time = opts.stale_time;
         e.opts.subs.insert(sub_id, opts);
@@ -187,19 +197,19 @@ impl Inner {
         result: Result<ErasedValue, ErasedValue>,
         ctx: &mut Transition,
     ) {
-        let Some(e) = self.current_entry(&flight.entry) else {
+        let Some(e) = self
+            .current_entry(&flight.entry)
+            .filter(|e| e.inflight() == Some(flight.seq))
+        else {
+            let (Ok(value) | Err(value)) = result;
+            ctx.retired.values.push(value);
             return;
         };
-        if e.inflight() != Some(flight.seq) {
-            return;
-        }
         // Starting a request does not make an invalidated value fresh.
         let still_invalid = result.is_err() && e.is_invalidated();
         match result {
-            Ok(value) => e
-                .content
-                .commit(value, flight.seq, ctx.now, e.compare.as_ref()),
-            Err(error) => e.content.fail_fetch(error, flight.seq),
+            Ok(value) => e.content.commit(value, flight.seq, ctx, e.compare.as_ref()),
+            Err(error) => e.content.fail_fetch(error, flight.seq, ctx),
         }
         e.replace_activity(
             if still_invalid {

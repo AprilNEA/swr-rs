@@ -51,7 +51,7 @@ fn gc_timers(effects: Vec<Effect>) -> Vec<(Instant, TimerToken)> {
     effects
         .into_iter()
         .filter_map(|e| match e {
-            Effect::ScheduleTimer { token, at } if matches!(token.kind, TimerKind::Gc(_)) => {
+            Effect::ScheduleTimer { token, at, .. } if matches!(token.kind, TimerKind::Gc(_)) => {
                 Some((at, token))
             }
             _ => None,
@@ -63,7 +63,9 @@ fn refresh_timers(effects: Vec<Effect>) -> Vec<(Instant, TimerToken)> {
     effects
         .into_iter()
         .filter_map(|e| match e {
-            Effect::ScheduleTimer { token, at } if matches!(token.kind, TimerKind::Refresh(_)) => {
+            Effect::ScheduleTimer { token, at, .. }
+                if matches!(token.kind, TimerKind::Refresh(_)) =>
+            {
                 Some((at, token))
             }
             _ => None,

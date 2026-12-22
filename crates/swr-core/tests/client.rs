@@ -10,6 +10,7 @@ mod common;
 mod client {
     mod mutations;
     mod reads;
+    mod reentrancy;
     mod retry;
     mod subscriptions;
     mod timers;

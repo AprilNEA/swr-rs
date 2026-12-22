@@ -7,7 +7,7 @@ use std::num::NonZeroUsize;
 use super::activity::Intent;
 use super::{Activity, Content, EntryCore, EntryId, Inner, Sequence, Transition};
 use crate::erased::ErasedValue;
-use crate::{CacheWrite, Instant, QueryKey, Segment};
+use crate::{CacheWrite, QueryKey, Segment};
 
 /// Every begin takes a ticket, including writes without an optimistic value.
 #[derive(Debug)]
@@ -26,6 +26,18 @@ pub(crate) enum MutationResult {
         error: Option<ErasedValue>,
         rollback: bool,
     },
+}
+
+impl MutationResult {
+    fn discard(self, ctx: &mut Transition) {
+        if let Self::Write(CacheWrite::Replace(value))
+        | Self::Failed {
+            error: Some(value), ..
+        } = self
+        {
+            ctx.retired.values.push(value);
+        }
+    }
 }
 
 pub(crate) enum Invalidation {
@@ -104,7 +116,7 @@ impl MutationBatch {
         result: MutationResult,
         content: &mut Content,
         seq: &mut Sequence,
-        now: Instant,
+        ctx: &mut Transition,
     ) {
         match result {
             MutationResult::Write(CacheWrite::Replace(value)) => {
@@ -114,20 +126,21 @@ impl MutationBatch {
                     self.read = None;
                     self.invalidation = None;
                 }
-                content.commit(value, seq.advance(), now, None);
+                content.commit(value, seq.advance(), ctx, None);
             }
-            MutationResult::Write(CacheWrite::KeepCommitted) => content.optimistic = None,
+            MutationResult::Write(CacheWrite::KeepCommitted) => content.set_overlay(None, ctx),
             MutationResult::Write(CacheWrite::Invalidate) => {
-                content.optimistic = None;
+                content.set_overlay(None, ctx);
                 self.invalidation = Some(Mark::DuringWrite);
             }
             MutationResult::KeepDisplayed => {}
             MutationResult::Failed { error, rollback } => {
                 if rollback && content.optimistic.is_some() {
                     // Data, its timestamp, and the preceding error never moved.
-                    content.optimistic = None;
+                    content.set_overlay(None, ctx);
+                    ctx.retired.values.extend(error);
                 } else if let Some(error) = error {
-                    content.fail_mutation(error);
+                    content.fail_mutation(error, ctx);
                 }
             }
         }
@@ -178,7 +191,7 @@ impl Inner {
         } else {
             e.replace_activity(Activity::Idle, ctx);
         }
-        e.content.commit(value, e.seq.advance(), ctx.now, None);
+        e.content.commit(value, e.seq.advance(), ctx, None);
         ctx.mark_touched(key);
         ctx.mark_notify(key);
     }
@@ -192,7 +205,7 @@ impl Inner {
         let e = self.entry_or_create(&key);
         let batch = MutationBatch::begin(e);
         e.replace_activity(Activity::Mutating(batch), ctx);
-        e.content.optimistic = optimistic;
+        e.content.set_overlay(optimistic, ctx);
         ctx.mark_touched(&key);
         ctx.mark_notify(&key);
         MutationToken {
@@ -213,15 +226,19 @@ impl Inner {
     ) {
         let MutationToken { entry, seq } = token;
         let Some(e) = self.current_entry(&entry) else {
+            result.discard(ctx);
             return;
         };
         let subscribed = e.is_active();
         let Activity::Mutating(batch) = &mut e.activity else {
+            result.discard(ctx);
             return;
         };
         if seq == e.seq {
-            batch.apply(result, &mut e.content, &mut e.seq, ctx.now);
+            batch.apply(result, &mut e.content, &mut e.seq, ctx);
             batch.revalidate = revalidate;
+        } else {
+            result.discard(ctx);
         }
         // A superseded future can release the gate, but cannot replace the
         // winner's decision or undo an intervening invalidation.
