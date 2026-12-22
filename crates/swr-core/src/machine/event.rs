@@ -111,16 +111,11 @@ pub(crate) struct Flight {
     pub(super) seq: Sequence,
 }
 
-#[derive(Debug)]
-pub(crate) struct TimerToken {
-    pub(super) entry: EntryId,
-    pub(super) kind: TimerKind,
-}
-
-#[derive(Debug)]
-pub(super) enum TimerKind {
+/// GC is owned by the client; polling is still scoped to an incarnation.
+#[derive(Clone, Debug)]
+pub(crate) enum TimerToken {
     Gc(GcGeneration),
-    Refresh(RefreshGeneration),
+    Refresh(EntryId, RefreshGeneration),
 }
 
 /// Inputs that do not return a value to the caller.

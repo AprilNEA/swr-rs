@@ -20,24 +20,15 @@ use crate::options::{QueryOptions, ReadPolicy, SwrEvent};
 use crate::runtime::Runtime;
 use crate::snapshot::{QueryState, Snapshot};
 
+mod builder;
 mod dispatch;
 mod mutation;
 mod resource;
 #[cfg(test)]
 mod tests;
 
+pub use builder::{CancellationPolicy, SwrClientBuilder};
 pub use resource::{Binding, RemoteResource, Resource};
-
-/// Controls whether shared reads continue after their consumers leave.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CancellationPolicy {
-    /// Detached reads finish and populate the cache even with no consumers.
-    #[default]
-    KeepRunning,
-    /// Abort a shared read when its last subscriber or direct waiter leaves.
-    /// Explicit background reads and mutations are not canceled.
-    CancelWhenUnused,
-}
 
 /// Shared core: the single `Inner` lock, the runtime, and the global
 /// default options.
@@ -52,48 +43,6 @@ pub(crate) struct Shared {
 #[derive(Clone)]
 pub struct SwrClient {
     shared: Arc<Shared>,
-}
-
-/// Builder for [`SwrClient`], overriding the global default [`QueryOptions`].
-#[must_use = "call build to create a client with these options"]
-#[derive(Debug, Default)]
-pub struct SwrClientBuilder {
-    defaults: QueryOptions,
-    cancellation_policy: CancellationPolicy,
-}
-
-impl SwrClientBuilder {
-    /// Override the global default options used by `fetch` reads and as the
-    /// aggregation fallback.
-    pub fn default_options(mut self, defaults: QueryOptions) -> Self {
-        self.defaults = defaults;
-        self
-    }
-
-    /// Choose the shared-read cancellation policy. Defaults to
-    /// [`CancellationPolicy::KeepRunning`]. With `CancelWhenUnused`, dropping
-    /// the last subscriber or pending direct read aborts the entire flight,
-    /// including retry backoff, without publishing a fetch error. Stale data
-    /// is retained. Immediate stale-while-revalidate refreshes, explicit idle
-    /// revalidation/prefetch intent, and mutations continue in the background.
-    pub fn cancellation_policy(mut self, policy: CancellationPolicy) -> Self {
-        self.cancellation_policy = policy;
-        self
-    }
-
-    /// Build the client on the given runtime.
-    pub fn build(self, runtime: Arc<dyn Runtime>) -> SwrClient {
-        SwrClient {
-            shared: Arc::new(Shared {
-                inner: Mutex::new(Inner::with_cancellation_policy(
-                    self.defaults.clone(),
-                    self.cancellation_policy,
-                )),
-                runtime,
-                defaults: self.defaults,
-            }),
-        }
-    }
 }
 
 /// Weak counterpart of [`SwrClient`].
@@ -149,6 +98,13 @@ impl SwrClient {
     /// Start building a client with custom defaults.
     pub fn builder() -> SwrClientBuilder {
         SwrClientBuilder::default()
+    }
+
+    /// Take a constant-time snapshot under the cache lock, without touching
+    /// any entries or resetting counters. Clones share the same statistics.
+    #[must_use]
+    pub fn stats(&self) -> crate::CacheStats {
+        self.shared.inner.lock().stats()
     }
 
     /// A weak handle for dependent-query fetchers: fetchers

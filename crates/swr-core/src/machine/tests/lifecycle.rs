@@ -50,8 +50,7 @@ fn shorter_then_unbounded_gc_revokes_both_pending_wakes() {
     }
 }
 
-/// A new subscription bumps `gc_gen`, so the pending GC timer is ignored
-/// when it fires.
+/// A new subscription revokes the idle deadline before the GC wake.
 #[test]
 fn gc_generation() {
     let mut m = Machine::new();
@@ -423,13 +422,7 @@ fn due_refresh_survives_faster_churn_and_fences_duplicate_callbacks() {
         let out = m.unsubscribe(&k, fast.outcome.sub_id);
         assert!(refresh_timers(out.effects).is_empty());
     }
-    let duplicate = TimerToken {
-        entry: token.entry.clone(),
-        kind: match &token.kind {
-            TimerKind::Refresh(generation) => TimerKind::Refresh(*generation),
-            TimerKind::Gc(_) => panic!("expected refresh token"),
-        },
-    };
+    let duplicate = token.clone();
     let out = m.handle(Event::TimerFired(duplicate));
     assert_eq!(start_fetch_seqs(&out.effects).len(), 1);
     let (next, _) = refresh_timers(out.effects).pop().unwrap();

@@ -62,6 +62,7 @@ impl EntryCore {
             Activity::Idle => false,
             Activity::Invalidated => true,
             Activity::Fetching(flight) => {
+                ctx.reads.deduplicated = ctx.reads.deduplicated.saturating_add(1);
                 flight.intent = flight.intent.max(intent);
                 return None;
             }
@@ -75,6 +76,7 @@ impl EntryCore {
                 (Some(signal), Some(receiver))
             }
         };
+        ctx.reads.inflight += 1;
         self.activity = Activity::Fetching(InFlight {
             intent,
             invalidated,
@@ -114,12 +116,11 @@ impl EntryCore {
 
     /// Release a retired flight's cancellation signal only after unlocking.
     pub(super) fn replace_activity(&mut self, next: Activity, ctx: &mut Transition) {
-        if let Activity::Fetching(InFlight {
-            signal: Some(signal),
-            ..
-        }) = std::mem::replace(&mut self.activity, next)
-        {
-            ctx.effects.push(Effect::ReleaseSignal(signal));
+        if let Activity::Fetching(flight) = std::mem::replace(&mut self.activity, next) {
+            ctx.reads.inflight -= 1;
+            if let Some(signal) = flight.signal {
+                ctx.effects.push(Effect::ReleaseSignal(signal));
+            }
         }
     }
 }

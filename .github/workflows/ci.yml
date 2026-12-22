@@ -71,6 +71,7 @@ jobs:
           cargo fmt --all --check
           cargo clippy --workspace --release --locked --all-targets -- -D warnings
           cargo test --workspace --release --locked
+          cargo test --release --locked --test stress -- --ignored --exact candidate_shared_gc
           python3 -m unittest
           python3 compare.py --pairs 6
       - uses: actions/upload-artifact@v4

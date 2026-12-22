@@ -8,6 +8,7 @@ use swr_core::QueryHandle;
 mod common;
 
 mod client {
+    mod capacity;
     mod mutations;
     mod reads;
     mod reentrancy;

@@ -1,6 +1,7 @@
 //! Resource assertions use the public API only. Environment variables scale
 //! short CI cases into bounded, opt-in long runs without changing workloads.
 
+mod capacity;
 mod clock;
 mod live;
 mod runtime;
@@ -23,6 +24,22 @@ fn paused() -> tokio::runtime::Runtime {
         .enable_time()
         .build()
         .unwrap()
+}
+
+#[test]
+fn prefix_invalidation() {
+    paused().block_on(capacity::prefixes(size("SWR_KEYS", 2_000, 500_000)));
+}
+
+#[test]
+fn idle_reclamation() {
+    paused().block_on(capacity::idle(size("SWR_KEYS", 2_000, 500_000), false));
+}
+
+#[test]
+#[ignore = "candidate-only shared GC contract; run explicitly, not on 0.3.1"]
+fn candidate_shared_gc() {
+    paused().block_on(capacity::idle(size("SWR_KEYS", 2_000, 500_000), true));
 }
 
 #[test]

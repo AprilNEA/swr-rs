@@ -68,16 +68,21 @@ impl EntryCore {
         }
     }
 
-    fn wait_for_result(&mut self, key: &QueryKey, ctx: &mut Transition) -> ReadOutcome {
+    fn wait_for_result(
+        &mut self,
+        key: &QueryKey,
+        bounded: bool,
+        ctx: &mut Transition,
+    ) -> ReadOutcome {
         if self.fetcher.is_none() && !self.is_mutating() {
             return ReadOutcome::NoFetcher;
         }
         let entry = self.id(key);
-        // Register before starting the flight so it belongs to the caller.
-        let waiter =
-            (self.cancellation_policy == CancellationPolicy::CancelWhenUnused).then(|| {
+        // A capacity eviction could otherwise race the unpolled result, even
+        // with KeepRunning. The registration does not change transport policy.
+        let waiter = (bounded || self.cancellation_policy == CancellationPolicy::CancelWhenUnused)
+            .then(|| {
                 self.waiters += 1;
-                self.gc_gen.advance();
                 WaiterToken(entry.clone())
             });
         let target = if self.is_mutating() {
@@ -127,9 +132,10 @@ impl Inner {
             e.opts.last_touch_gc_time = Some(opts.gc_time);
             // No more state changes on this path. Apply the normal post-rule
             // in place instead of allocating a key list and looking it up again.
-            e.after_touch(&key, self.defaults.gc_time, ctx);
+            e.after_touch(&key, self.defaults.gc_time, &mut self.idle, ctx);
             return ReadOutcome::Ready(e.snapshot_now());
         }
+        let bounded = self.idle.bounded();
         let e = self.entry_or_create(&key);
         e.register(fetcher, compare, ctx);
         e.opts.last_touch_gc_time = Some(opts.gc_time);
@@ -145,7 +151,7 @@ impl Inner {
             }
             return ReadOutcome::Ready(e.snapshot_now());
         }
-        e.wait_for_result(&key, ctx)
+        e.wait_for_result(&key, bounded, ctx)
     }
 
     pub(super) fn on_subscribe(
@@ -160,13 +166,13 @@ impl Inner {
             opts,
         } = query;
         let sub_id = self.next_sub_id.advance();
+        self.subscribers += 1;
         let e = self.entry_or_create(&key);
         ctx.mark_touched(&key);
         e.register(fetcher, compare, ctx);
         e.opts.last_touch_gc_time = Some(opts.gc_time);
         let stale_time = opts.stale_time;
         e.opts.subscribe(sub_id, opts);
-        e.gc_gen.advance();
         ctx.mark_refresh_changed(&key);
         if e.is_stale(stale_time, ctx.now) {
             e.refresh_stale(&key, stale_time, Intent::Consumer, ctx);
@@ -189,6 +195,7 @@ impl Inner {
         if !e.opts.unsubscribe(sub_id) {
             return;
         }
+        self.subscribers -= 1;
         ctx.mark_touched(key);
         ctx.mark_refresh_changed(key);
     }

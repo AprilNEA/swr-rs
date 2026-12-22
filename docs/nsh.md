@@ -15,7 +15,7 @@ Web support starts with `swr` 0.1.5 and `swr-nsh` 0.1.1. The adapter in
 ```toml
 [dependencies]
 nsh-core = "0.10.1"
-swr = { version = "0.3.2", default-features = false, features = ["web", "nsh"] }
+swr = { version = "0.4.0", default-features = false, features = ["web", "nsh"] }
 ```
 
 ## Follow the selected account
@@ -78,30 +78,57 @@ result. Do not try to restore the engine with `Owner::run` in a browser task.
 use nsh_core::prelude::*;
 use swr::{CancellationPolicy, QueryOptions, SwrClient, nsh};
 
-let cache = nsh::client_with(
-    SwrClient::builder().cancellation_policy(CancellationPolicy::CancelWhenUnused),
-);
-let sites = nsh::owner_fetcher(
-    |(_, tenant): (&'static str, u64)| async move {
-        let response = fetch(format!("https://example.org/sites/{tenant}")).await?;
-        if !response.ok() {
-            return Err(format!("HTTP {}", response.status()));
-        }
-        Ok(response.text())
-    },
-    || "session ended".to_owned(),
-);
-let verified_tenant = signal(None::<u64>);
-let query = cache.query(move |client| {
-    let tenant = verified_tenant.get()?;
-    let options = QueryOptions {
-        revalidate_on_focus: false,
-        revalidate_on_online: false,
-        refresh_interval: None,
-        ..Default::default()
+// Mount this owner only after verifying the session.
+#[component]
+fn Session() -> impl IntoElement {
+    let cache = nsh::client_with(
+        SwrClient::builder().cancellation_policy(CancellationPolicy::CancelWhenUnused),
+    );
+    let sites = nsh::owner_fetcher(
+        |(_, tenant): (&'static str, u64)| async move {
+            let response = fetch(format!("https://example.org/sites/{tenant}")).await?;
+            if !response.ok() {
+                return Err(format!("HTTP {}", response.status()));
+            }
+            Ok(response.text())
+        },
+        || "session ended".to_owned(),
+    );
+    let verified_tenant = signal(Some(42_u64));
+    let first = signal(true);
+    let second = signal(true);
+    let panel = move |name: &'static str, mounted: Signal<bool>| {
+        let sites = sites.clone();
+        when(mounted, move || {
+            let sites = sites.clone();
+            let query = cache.query(move |client| {
+                let tenant = verified_tenant.get()?;
+                let options = QueryOptions {
+                    revalidate_on_focus: false,
+                    revalidate_on_online: false,
+                    refresh_interval: None,
+                    ..Default::default()
+                };
+                Some(client.subscribe(("sites", tenant), sites.clone(), options))
+            });
+            view().child(text(move || {
+                let Some(s) = query.state().get() else {
+                    return format!("{name} idle");
+                };
+                let data = s.data.as_ref().map_or("Loading", |v| v.as_str());
+                match s.error {
+                    Some(e) => format!("{name}: {data} ({e})"),
+                    None => format!("{name}: {data}"),
+                }
+            }))
+        })
     };
-    Some(client.subscribe(("sites", tenant), sites.clone(), options))
-});
+    view()
+        .child(view().on_press(move || first.set(false)).child(text("Close A")))
+        .child(view().on_press(move || second.set(false)).child(text("Close B")))
+        .child(panel("A", first))
+        .child(panel("B", second))
+}
 ```
 
 Grant the API host in `nsh.json` and configure CORS for the browser. The
@@ -110,10 +137,19 @@ construction and polling happen there, including after `await`. The second
 closure supplies a typed error **outside NSH** if a client outlives the
 owner. It preserves the application's error type without requiring `Clone`.
 
-The default is `KeepRunning`. With `CancelWhenUnused`, dropping the last
-consumer drops the pending NSH load, too. NSH Web's `fetch` then aborts the
-browser request on the engine pump. A custom RPC must propagate cancellation
-itself. See [cancellation semantics](queries.md#cancel-unused-reads).
+Each panel owns a separate query for the same key; both share the session's
+cache and loader. Closing A disposes only A's watcher, so B still receives the
+shared result. Closing B removes the last consumer. Do not create `owner_fetcher`
+inside A: disposing its owner would stop the load even while B needs it.
+
+The default is `KeepRunning`. The example opts into `CancelWhenUnused`, so
+after both panels close (and no other subscription, observer or pending fetch
+needs the read), SWR drops the pending loader future. NSH Web's `fetch` then
+aborts the browser request on the engine pump. This does not preempt arbitrary
+blocking I/O or detached tasks, and a custom RPC must propagate cancellation
+itself; server-side work is not rolled back. Disposing the session owner also
+ends its NSH tasks regardless of the client policy. See
+[cancellation semantics](queries.md#cancel-unused-reads).
 
 ## Gate queries on a verified session
 
@@ -150,8 +186,8 @@ gate that mounts a fresh shared cache only after verification.
   without a refresh action. In both cases, keep the source `SwrClient` alive.
 
 NSH drops each watcher when its owner unmounts or the query changes keys.
-Keeping a copy of `Query` does not extend that lifetime. Unsubscribing does not
-cancel an in-flight request shared by other views. See the [headless tests](../crates/swr-nsh/tests/nsh.rs)
+`Query` is a copyable signal handle: dropping a copy does not unsubscribe,
+and keeping a copy does not extend its owner's lifetime. See the [headless tests](../crates/swr-nsh/tests/nsh.rs)
 for examples of sharing, switching accounts, and retrying after failure.
 
 TSX views need a Rust module or component to expose this data. The adapter is

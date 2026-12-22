@@ -160,7 +160,14 @@ impl EntryCore {
     fn invalidate(&mut self, key: &QueryKey, ctx: &mut Transition) {
         // A stale mark is not an access. Preserve the original idle deadline,
         // but still schedule GC if invalidation retires a background flight.
-        if !self.is_quiescent() {
+        if self.is_quiescent() {
+            // No observer can see this internal stale flag. A detached waiter
+            // may still be listening for a commit, so keep its notification.
+            if self.tx.receiver_count() == 0 {
+                self.activity = Activity::Invalidated;
+                return;
+            }
+        } else {
             ctx.mark_touched(key);
         }
         ctx.mark_notify(key);

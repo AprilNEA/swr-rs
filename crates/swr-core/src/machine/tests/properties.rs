@@ -234,7 +234,20 @@ impl Pending {
     }
 
     fn check(&self, m: &Machine, k: &QueryKey) {
-        let Some(e) = m.inner.entries.get(k) else {
+        let stats = m.inner.stats();
+        let entries = &m.inner.entries;
+        assert_eq!(stats.entries, entries.len());
+        assert_eq!(
+            stats.idle_entries,
+            entries.values().filter(|e| e.is_quiescent()).count()
+        );
+        assert_eq!(
+            stats.inflight,
+            entries.values().filter(|e| e.inflight().is_some()).count()
+        );
+        assert_eq!(stats.subscribers, self.subs.len());
+        m.inner.idle.check(entries);
+        let Some(e) = entries.get(k) else {
             assert!(self.subs.is_empty() && self.waiters.is_empty() && self.writes.is_empty());
             return;
         };
@@ -289,8 +302,10 @@ proptest! {
     fn random_event_sequences_preserve_invariants(
         ops in proptest::collection::vec(op_strategy(), 1..100),
         cancel in any::<bool>(),
+        limit in proptest::option::of(0..=2_usize),
     ) {
         let mut m = Machine::new();
+        m.inner.idle = IdleQueue::new(limit);
         if cancel {
             m.inner.cancellation_policy = CancellationPolicy::CancelWhenUnused;
         }

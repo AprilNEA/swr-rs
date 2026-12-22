@@ -68,6 +68,20 @@ impl Drop for WriteBack {
 }
 
 #[test]
+fn capacity_eviction_drops_values_after_unlocking() {
+    bounded(async {
+        let client = swr_core::SwrClient::builder()
+            .max_idle_entries(1)
+            .build(Arc::new(crate::common::TestRuntime));
+        client.set::<_, _, String>("old", Some(WriteBack(client.downgrade())));
+        client.set::<_, u32, String>("next", 3);
+        // Dropping old writes k, which evicts next. Both dispatches completed.
+        assert_eq!(client.stats().evictions, 2);
+        assert!(client.peek::<_, Option<WriteBack>, String>("k").is_some());
+    });
+}
+
+#[test]
 fn replacing_a_value_allows_a_newer_write_from_its_destructor() {
     bounded(async {
         let client = client();

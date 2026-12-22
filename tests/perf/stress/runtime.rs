@@ -12,6 +12,13 @@ struct Count {
     panics: AtomicUsize,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Usage {
+    pub total: usize,
+    pub live: usize,
+    pub peak: usize,
+}
+
 struct Ticket(Arc<Count>);
 
 impl Ticket {
@@ -80,6 +87,14 @@ impl Meter {
         self.tasks.live.load(SeqCst)
     }
 
+    pub(super) fn usage(&self) -> [Usage; 2] {
+        [&self.tasks, &self.timers].map(|counter| Usage {
+            total: counter.total.load(SeqCst),
+            live: counter.live.load(SeqCst),
+            peak: counter.peak.load(SeqCst),
+        })
+    }
+
     pub(super) fn report(&self) {
         for (name, counter) in [("tasks", &self.tasks), ("timers", &self.timers)] {
             assert_eq!(counter.panics.load(SeqCst), 0, "panic in {name}");
@@ -94,6 +109,12 @@ impl Meter {
 
     // Wait for natural cleanup, before dropping the client or the executor.
     pub(super) async fn drained(&self) {
+        self.wait_drained().await;
+        self.report();
+    }
+
+    // Separate elapsed measurements from printing their results.
+    pub(super) async fn wait_drained(&self) {
         tokio::time::timeout(Duration::from_secs(10), async {
             while self.live() != 0 || self.timers.live.load(SeqCst) != 0 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -101,6 +122,5 @@ impl Meter {
         })
         .await
         .expect("SWR work did not drain");
-        self.report();
     }
 }

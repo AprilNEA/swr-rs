@@ -97,10 +97,50 @@ request. The last polling lease cancels the timer. A deadline beyond the
 clock's range does not arm a sleeper.
 
 Polling is opt-in, not a cache size limit. GC only removes idle entries;
-choose finite `gc_time` values and bound key cardinality in the application.
+choose a finite `gc_time` and optionally limit the number of idle keys.
 Keep a `SwrClient` alive, use `downgrade()` when a stored loader needs the
 client, and avoid cyclic dependencies between loaders. Use an explicit
 transport timeout for work that might never complete.
+
+## Bound and observe idle entries
+
+The default is 300 seconds of idle retention with no count limit. For example,
+inside a Tokio task, keep only the most recently used idle key:
+
+```rust
+use swr::{CacheStats, SwrClient};
+
+let client = SwrClient::builder()
+    .max_idle_entries(1)
+    .build(swr::default_runtime());
+client.set::<_, u32, ()>("first", 1);
+client.set::<_, u32, ()>("second", 2);
+let stats: CacheStats = client.stats();
+assert_eq!((stats.idle_entries, stats.evictions), (1, 1));
+assert!(client.peek::<_, u32, ()>("first").is_none());
+```
+
+A write, a cache hit (including `CacheOnly`) or a transition back to idle
+makes the entry most recent. `peek()`, `stats()` and invalidating an already
+idle key do not. Ties follow the order of operations under the client lock.
+`max_idle_entries(0)` keeps concurrent work shareable but drops results as
+soon as there is no demand or pending work. Even `Duration::MAX` does not
+exempt an idle entry from capacity eviction. Bound key diversity and payload
+sizes separately: this is neither a byte budget nor a cap on active queries.
+
+One client-level alarm serves finite idle deadlines. Large sets of due keys
+are collected in batches, outside the polling schedule. Extending a deadline
+can reuse an earlier wake, which checks the new deadline before collecting.
+The optional capacity index adds logarithmic work on idle hits. Without a
+limit, ordinary hot hits that extend an existing deadline do not reindex it.
+
+`stats()` takes the same lock as `peek()` but does not scan the cache. Clones
+see the same snapshot. `entries` includes `idle_entries`. `subscribers` counts
+live subscriptions and observers, not direct `fetch` calls. `inflight` counts
+shared read flights, not writes or detached transports. `deduplicated` counts
+attempts that joined an existing flight, not fresh hits. `evictions` counts
+capacity removals and `expirations` counts timed removals. These last three
+counters accumulate for the lifetime of the client, saturating at `u64::MAX`.
 
 ## Request a refresh
 
@@ -165,7 +205,9 @@ Active entries with a loader refetch. Idle entries stay stale until needed.
 Invalidating an already idle entry does not extend its GC deadline. This applies
 whether you invalidate one resource, a family, or a prefix. A stream of updates
 cannot keep unused entries alive. Reading a `CacheOnly` hit still renews the
-idle lifetime; `peek()` does not.
+idle lifetime; `peek()` does not. Family and prefix operations still scan the
+cache under the client lock. They skip watch publication for idle keys with
+no listeners. Prefer an exact resource when you already know the key.
 
 ## Apply an optimistic edit
 

@@ -65,6 +65,41 @@ async fn cache_hit_but_not_invalidation_extends_idle_deadline() {
     assert!(client.peek::<_, u32, ()>(key).is_none());
 }
 
+#[tokio::test(start_paused = true)]
+async fn losing_one_gc_task_does_not_disable_idle_collection() {
+    #[derive(Default)]
+    struct DropFirst(AtomicU32);
+
+    impl Runtime for DropFirst {
+        fn now(&self) -> Instant {
+            TestRuntime.now()
+        }
+
+        fn spawn(&self, task: RuntimeFuture) {
+            if self.0.fetch_add(1, Ordering::Relaxed) != 0 {
+                TestRuntime.spawn(task);
+            }
+        }
+
+        fn sleep_until(&self, at: Instant) -> RuntimeFuture {
+            TestRuntime.sleep_until(at)
+        }
+    }
+
+    let runtime = Arc::new(DropFirst::default());
+    let client = SwrClient::new(runtime.clone());
+    client.set::<_, u32, ()>("first", 1);
+    assert_eq!(runtime.0.load(Ordering::Relaxed), 1, "no recursive retry");
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    client.set::<_, u32, ()>("later", 2);
+    tokio::time::sleep(Duration::from_secs(291)).await;
+    assert!(client.peek::<_, u32, ()>("first").is_none());
+    assert!(client.peek::<_, u32, ()>("later").is_some());
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(client.stats().entries, 0);
+    assert_eq!(client.stats().expirations, 2);
+}
+
 struct TrackedTimers(mpsc::UnboundedSender<oneshot::Receiver<()>>);
 
 impl Runtime for TrackedTimers {

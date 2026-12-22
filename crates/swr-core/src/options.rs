@@ -27,7 +27,9 @@ pub struct QueryOptions {
     /// request, and explicit refreshes and timer ticks bypass this window.
     /// Default: 2 seconds.
     pub stale_time: Duration,
-    /// Delay before an idle entry is garbage-collected. Default: 300 seconds.
+    /// Idle time before eligibility for GC. Default: 300 seconds. An idle
+    /// capacity limit can evict entries earlier, even with `Duration::MAX`.
+    /// Invalidating an already idle key does not renew its lifetime.
     pub gc_time: Duration,
     /// Background refresh interval while subscribed. Default: `None`.
     /// The shortest positive interval among active subscribers wins; `None`

@@ -16,7 +16,7 @@
 //! A GPUI app that brings no tokio disables the defaults:
 //!
 //! ```toml
-//! swr = { version = "0.3.2", default-features = false, features = ["gpui"] }
+//! swr = { version = "0.4.0", default-features = false, features = ["gpui"] }
 //! ```
 //!
 //! and builds its client with `swr::gpui::client(cx)`. To supply your own
@@ -26,6 +26,27 @@
 //! (Rust 1.98 or later), select `gpui-pre` and use `swr::gpui_pre::client(cx)`.
 //! The adapters expose the same API shape, but their GPUI entities and contexts
 //! are distinct types. Neither feature changes the other's meaning.
+//!
+//! To limit idle retention without capping active reads or subscriptions:
+//!
+//! ```
+//! # #[cfg(all(feature = "tokio", not(target_arch = "wasm32")))]
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() {
+//! use swr::{CacheStats, SwrClient};
+//!
+//! let client = SwrClient::builder()
+//!     .max_idle_entries(1)
+//!     .build(swr::default_runtime());
+//! client.set::<_, u32, ()>("first", 1);
+//! client.set::<_, u32, ()>("second", 2);
+//! let stats: CacheStats = client.stats();
+//! assert_eq!((stats.idle_entries, stats.evictions), (1, 1));
+//! assert!(client.peek::<_, u32, ()>("first").is_none());
+//! # }
+//! # #[cfg(not(all(feature = "tokio", not(target_arch = "wasm32"))))]
+//! # fn main() {}
+//! ```
 //!
 //! In a native Tokio application:
 //!
@@ -86,11 +107,12 @@
 use std::sync::Arc;
 
 pub use swr_core::{
-    Binding, BoxedFuture, CacheWrite, CancellationPolicy, Closed, ErasedValue, FetchError, Fetcher,
-    Instant, IntoKeyPrefix, IntoQueryKey, IntoSegment, IntoSegments, MaybeSend, MaybeSync,
-    MutateOptions, Observer, QueryHandle, QueryKey, QueryOptions, QueryState, ReadPolicy,
-    RemoteResource, Resource, Retry, RetryPolicy, RevalidateOutcome, Revalidator, Runtime,
-    RuntimeFuture, Segment, Snapshot, SwrClient, SwrClientBuilder, SwrEvent, WeakSwrClient,
+    Binding, BoxedFuture, CacheStats, CacheWrite, CancellationPolicy, Closed, ErasedValue,
+    FetchError, Fetcher, Instant, IntoKeyPrefix, IntoQueryKey, IntoSegment, IntoSegments,
+    MaybeSend, MaybeSync, MutateOptions, Observer, QueryHandle, QueryKey, QueryOptions, QueryState,
+    ReadPolicy, RemoteResource, Resource, Retry, RetryPolicy, RevalidateOutcome, Revalidator,
+    Runtime, RuntimeFuture, Segment, Snapshot, SwrClient, SwrClientBuilder, SwrEvent,
+    WeakSwrClient,
 };
 
 #[cfg(all(feature = "tokio", not(target_arch = "wasm32")))]

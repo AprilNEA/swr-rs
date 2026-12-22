@@ -23,6 +23,7 @@ macro_rules! counter {
 counter!(Incarnation);
 counter!(Sequence);
 counter!(SubscriptionId);
+counter!(IdleOrder);
 counter!(GcGeneration);
 counter!(RefreshGeneration);
 counter!(SnapshotVersion);

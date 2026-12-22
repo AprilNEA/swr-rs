@@ -44,6 +44,7 @@ mod options;
 mod retry;
 mod runtime;
 mod snapshot;
+mod stats;
 
 /// The one `Instant` used across the library. On native targets it
 /// is a zero-cost re-export of [`std::time::Instant`]; on `wasm32` it is
@@ -64,3 +65,4 @@ pub use options::{CacheWrite, MutateOptions, QueryOptions, ReadPolicy, SwrEvent}
 pub use retry::{Retry, RetryPolicy};
 pub use runtime::{Runtime, RuntimeFuture};
 pub use snapshot::{QueryState, Snapshot};
+pub use stats::CacheStats;

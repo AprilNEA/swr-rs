@@ -69,6 +69,10 @@ for larger measurements; use a release build to avoid debug-only overhead:
 ```sh
 cd tests/perf
 SWR_KEYS=100000 cargo test --release --locked --test stress high_cardinality -- --nocapture
+SWR_KEYS=100000 cargo test --release --locked --test stress prefix_invalidation -- --exact --nocapture
+SWR_KEYS=100000 cargo test --release --locked --test stress idle_reclamation -- --exact --nocapture
+# Candidate only: deliberately excluded from the portable/default test run.
+SWR_KEYS=100000 cargo test --release --locked --test stress candidate_shared_gc -- --ignored --exact --nocapture
 SWR_DAYS=30 cargo test --release --locked --test stress virtual_days -- --nocapture
 SWR_SECONDS=900 cargo test --release --locked --test stress wall_clock -- --nocapture
 ```
@@ -77,6 +81,36 @@ SWR_SECONDS=900 cargo test --release --locked --test stress wall_clock -- --noca
   data and sampled reloads, protects a similar prefix and checks every entry
   after GC. It also bounds scheduling during 10,000 same-interval mounts.
   Start small: the maximum accepted 500,000 keys can consume substantial RAM.
+- `prefix_invalidation` creates a fresh cache for each exact 0%, 1% and 100%
+  prefix hit ratio. `SWR_KEYS` must be a positive multiple of 100 (default
+  2,000, maximum 500,000). There is also one unrelated, observed hot control
+  key. A separate OS thread completes its first `peek` before synchronous
+  invalidation starts, reads until explicitly stopped, and is joined before
+  verification or cleanup. The RAII stop/join guard also handles unwinding.
+  `prefix_time` separates `invalidate_ns` (only the public call) and
+  `hot_peek_max_ns` (maximum end-to-end hot read over this short window) from
+  `prefix_result`, which reports matching keys, actual reloads, hot read
+  samples and retained keys. Every entry keeps its old value immediately
+  after invalidation; `EnsureFresh` then reloads exactly the matching entries.
+  These verification reads and all thread startup/join costs are outside the
+  invalidation timer. The read maximum includes API overhead and OS scheduling;
+  it is a latency proxy, **not precise lock-wait time**, and does not prove a
+  read overlapped the critical section. No elapsed-time limit is asserted.
+- `idle_reclamation` inserts finite-idle keys without yielding, so all keys
+  coexist with the same paused-clock deadline. It checks payload ownership
+  before and after yielding, advances virtual time, and waits for natural
+  reclamation while keeping the client alive. `idle_time` reports separate
+  population and reclamation wall times; reclamation includes virtual-clock
+  advancement and executor draining, not a real 100 ms sleep or a GC-only CPU
+  time. `idle_result` reports queued tasks before the first yield, resident
+  tasks/timers after yielding, and zero retained keys/payloads. The meter's
+  final `tasks`/`timers` lines give lifetime totals, peaks and live counts.
+- `candidate_shared_gc` repeats the idle workload with a candidate-only
+  resource contract: at least 100 co-resident keys must use at most two SWR
+  task spawns/peak tasks and two peak timers, rather than one sleeping task
+  per key. This test is ignored by default so the portable tests can run
+  unchanged on 0.3.1. Run the explicit `--ignored --exact` command on the
+  candidate before release; an ordinary suite run does not check this contract.
 - `virtual_days` advances one hour at a time (up to 365 days). It verifies
   progress, stale data during errors, recovery and pending-loader cancellation.
   It is a clock test, not elapsed uptime.
@@ -93,6 +127,21 @@ they do not establish a byte cap. To measure peak RSS, time the **test
 executable** printed by `cargo test --release --locked --test stress --no-run`,
 not compilation (`/usr/bin/time -l` on macOS, `-v` on Linux). Pass
 `--exact <test-name> --nocapture` to that executable.
+
+For a pre-release 0.3.1 comparison, copy the **entire same stress directory**
+into an isolated 0.3.1 consumer, register `stress/main.rs` as its test target,
+and use the same Tokio features (`rt-multi-thread`, `time`, `sync`, `test-util`).
+Run `prefix_invalidation` and `idle_reclamation` separately on both consumers
+with identical `SWR_KEYS`, release profile, compiler, resolved third-party
+versions and hardware. Alternate fresh test processes and retain raw output;
+these are descriptive measurements, not statistically paired benchmarks or
+timing gates. Keep time lines separate from correctness/resource lines. The
+existing meter's ten-second virtual drain timeout is a liveness guard, not
+a performance threshold. Do not run `candidate_shared_gc` on the 0.3.1 side.
+This manual comparison does not change the 0.3.0 baseline, lockfiles, or
+`compare.py` protocol described above. Re-run both sides whenever the test
+sources change; the original `high_cardinality` workload and output remain
+available unchanged.
 
 ### Workspace checks and minimum Rust versions
 

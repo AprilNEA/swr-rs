@@ -8,7 +8,8 @@ result arrives. Concurrent reads of the same key share one request.
 
 ## Quick start
 
-Upgrading? Read the [0.3 migration guide](https://github.com/AprilNEA/swr-rs/blob/master/docs/migration-0.3.md)
+Upgrading from 0.3? See the [0.4 migration guide](https://github.com/AprilNEA/swr-rs/blob/master/docs/migration-0.4.md)
+for idle lifetimes, optional capacity and statistics. See the [0.3 migration guide](https://github.com/AprilNEA/swr-rs/blob/master/docs/migration-0.3.md)
 for interrupted reads, polling and HTTP limits. From 0.1.x, start with the
 [0.2 migration guide](https://github.com/AprilNEA/swr-rs/blob/master/docs/migration-0.2.md).
 
@@ -18,7 +19,7 @@ local checkout instead, replace the `swr` line with
 
 ```toml
 [dependencies]
-swr = "0.3.2"
+swr = "0.4.0"
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
@@ -79,6 +80,12 @@ Share one `SwrClient` across callers that should share data. Clones use the
 same cache. Include every input that changes the result in the key, such as
 `("inbox", account_id)`. For a query used in several places, define its key,
 value and error types once with a [typed resource](https://github.com/AprilNEA/swr-rs/blob/master/docs/queries.md).
+
+Idle entries share a GC alarm per client. To cap retained idle keys, use
+`SwrClient::builder().max_idle_entries(512).build(swr::default_runtime())`.
+Active work does not count against that limit. `client.stats()` reports live
+counts, coalesced requests, capacity evictions and time-based expirations.
+See [idle retention](https://github.com/AprilNEA/swr-rs/blob/master/docs/queries.md#bound-and-observe-idle-entries).
 
 ## Examples
 

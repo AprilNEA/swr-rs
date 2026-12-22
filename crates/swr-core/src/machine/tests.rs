@@ -5,6 +5,7 @@ use crate::erased::{ErasedValue, erased_eq};
 use crate::{CacheWrite, ReadPolicy, Segment, SwrEvent};
 
 mod cancellation;
+mod idle_queue;
 mod lifecycle;
 mod properties;
 mod reads;
@@ -51,7 +52,7 @@ fn gc_timers(effects: Vec<Effect>) -> Vec<(Instant, TimerToken)> {
     effects
         .into_iter()
         .filter_map(|e| match e {
-            Effect::ScheduleTimer { token, at, .. } if matches!(token.kind, TimerKind::Gc(_)) => {
+            Effect::ScheduleTimer { token, at, .. } if matches!(token, TimerToken::Gc(_)) => {
                 Some((at, token))
             }
             _ => None,
@@ -63,9 +64,7 @@ fn refresh_timers(effects: Vec<Effect>) -> Vec<(Instant, TimerToken)> {
     effects
         .into_iter()
         .filter_map(|e| match e {
-            Effect::ScheduleTimer { token, at, .. }
-                if matches!(token.kind, TimerKind::Refresh(_)) =>
-            {
+            Effect::ScheduleTimer { token, at, .. } if matches!(token, TimerToken::Refresh(..)) => {
                 Some((at, token))
             }
             _ => None,

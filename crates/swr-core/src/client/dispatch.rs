@@ -9,7 +9,9 @@ use tokio::sync::oneshot;
 
 use super::Shared;
 use crate::erased::ErasedValue;
-use crate::machine::{Command, Commit, Effect, Event, Flight, HandleOutput, Interrupted};
+use crate::machine::{
+    Command, Commit, Effect, Event, Flight, HandleOutput, Interrupted, TimerToken,
+};
 
 /// Arm before calling `spawn`: an executor can discard an unpolled future.
 /// A superseded flight cannot retire its replacement, even after eviction.
@@ -35,6 +37,34 @@ impl Drop for FlightGuard {
         if let Some(flight) = self.flight.take() {
             if let Some(shared) = self.shared.upgrade() {
                 shared.dispatch(Interrupted(flight));
+            }
+        }
+    }
+}
+
+// A lost shared GC task would otherwise prevent all later idle deadlines
+// from scheduling a wake. Normal cancellation and completion disarm this guard.
+struct TimerGuard {
+    shared: Weak<Shared>,
+    token: Option<TimerToken>,
+}
+
+impl TimerGuard {
+    fn finish(mut self, fired: bool) {
+        if let (true, Some(token)) = (fired, self.token.take()) {
+            if let Some(shared) = self.shared.upgrade() {
+                shared.dispatch(Event::TimerFired(token));
+            }
+        }
+    }
+}
+
+impl Drop for TimerGuard {
+    fn drop(&mut self) {
+        if let Some(token) = &self.token {
+            if let Some(shared) = self.shared.upgrade() {
+                let signal = shared.inner.lock().abandon_timer(token);
+                drop(signal);
             }
         }
     }
@@ -137,16 +167,14 @@ impl Shared {
                 });
             }
             Effect::ScheduleTimer { token, at, cancel } => {
-                let weak = Arc::downgrade(self);
+                let guard = TimerGuard {
+                    shared: Arc::downgrade(self),
+                    token: Some(token),
+                };
                 let runtime = Arc::clone(&self.runtime);
                 self.runtime.spawn(Box::pin(async move {
                     let sleep = async { runtime.sleep_until(at).await };
-                    if cancellable(sleep, Some(cancel)).await.is_none() {
-                        return;
-                    }
-                    if let Some(shared) = weak.upgrade() {
-                        shared.dispatch(Event::TimerFired(token));
-                    }
+                    guard.finish(cancellable(sleep, Some(cancel)).await.is_some());
                 }));
             }
         }

@@ -21,6 +21,7 @@ mod content;
 mod event;
 mod flight;
 mod identity;
+mod idle;
 mod lifecycle;
 mod read;
 #[cfg(test)]
@@ -32,12 +33,12 @@ use content::Content;
 pub(crate) use event::Flight;
 pub(crate) use event::{
     BeginMutation, Command, Effect, Event, HandleOutput, Read, ReadOutcome, Registration,
-    Revalidate, Subscribe, Subscription, WaiterToken,
+    Revalidate, Subscribe, Subscription, TimerToken, WaiterToken,
 };
-use event::{TimerKind, TimerToken};
 pub(crate) use flight::{Commit, Interrupted};
 pub(crate) use identity::{EntryId, Sequence, SnapshotVersion, SubscriptionId};
 use identity::{GcGeneration, Incarnation, RefreshGeneration};
+use idle::IdleQueue;
 pub(crate) use write::{Invalidation, MutationResult, MutationToken};
 
 /// Option aggregation across active subscribers plus the latest read.
@@ -131,8 +132,7 @@ struct EntryCore {
     interrupted: Sequence,
     cancellation_policy: CancellationPolicy,
     waiters: usize,
-    gc_gen: GcGeneration,
-    gc: Option<lifecycle::GcTimer>,
+    idle: Option<idle::Idle>,
     refresh_gen: RefreshGeneration,
     refresh: Option<lifecycle::RefreshTimer>,
     /// Focus-triggered revalidation is suppressed until this instant
@@ -164,8 +164,7 @@ impl EntryCore {
             interrupted: Sequence::default(),
             cancellation_policy,
             waiters: 0,
-            gc_gen: GcGeneration::default(),
-            gc: None,
+            idle: None,
             refresh_gen: RefreshGeneration::default(),
             refresh: None,
             focus_blocked_until: None,
@@ -210,18 +209,25 @@ impl EntryCore {
 
 /// Dropping the last reference can run arbitrary user code, including a
 /// captured handle's `Unsubscribe`. Move ownership across the lock boundary
-/// even on a discarded result or a cache-only miss. A command replaces at
-/// most one registration or evicts one entry, but may displace several values.
+/// even on a discarded result, cache-only miss, or batch of expirations.
 #[derive(Default)]
 pub(crate) struct Retired {
     fetcher: Option<ErasedFetcher>,
     compare: Option<ErasedCompare>,
-    entry: Option<Box<EntryCore>>,
+    entries: Vec<EntryCore>,
     values: Vec<ErasedValue>,
+}
+
+/// Updated at the two flight transitions, not by scanning the table.
+#[derive(Clone, Copy, Default)]
+struct ReadCounts {
+    inflight: usize,
+    deduplicated: u64,
 }
 
 /// Per-`handle()` working set: effects plus ordered, deduplicated key marks.
 pub(crate) struct Transition {
+    reads: ReadCounts,
     now: Instant,
     retired: Retired,
     effects: Vec<Effect>,
@@ -238,8 +244,9 @@ pub(crate) struct Transition {
 }
 
 impl Transition {
-    fn new(now: Instant) -> Self {
+    fn new(now: Instant, reads: ReadCounts) -> Self {
         Self {
+            reads,
             now,
             retired: Retired::default(),
             effects: Vec::new(),
@@ -279,6 +286,9 @@ impl Transition {
 
 /// The state machine. One instance behind the client's single lock.
 pub(crate) struct Inner {
+    idle: IdleQueue,
+    reads: ReadCounts,
+    subscribers: usize,
     entries: HashMap<QueryKey, EntryCore>,
     defaults: QueryOptions,
     next_sub_id: SubscriptionId,
@@ -290,19 +300,35 @@ pub(crate) struct Inner {
 impl Inner {
     #[cfg(test)]
     fn new(defaults: QueryOptions) -> Self {
-        Self::with_cancellation_policy(defaults, CancellationPolicy::KeepRunning)
+        Self::configured(defaults, CancellationPolicy::KeepRunning, None)
     }
 
-    pub(crate) fn with_cancellation_policy(
+    pub(crate) fn configured(
         defaults: QueryOptions,
         cancellation_policy: CancellationPolicy,
+        max_idle_entries: Option<usize>,
     ) -> Self {
         Self {
+            idle: IdleQueue::new(max_idle_entries),
+            reads: ReadCounts::default(),
+            subscribers: 0,
             entries: HashMap::new(),
             defaults,
             next_sub_id: SubscriptionId::default(),
             next_incarnation: Incarnation::default(),
             cancellation_policy,
+        }
+    }
+
+    pub(crate) fn stats(&self) -> crate::CacheStats {
+        crate::CacheStats {
+            entries: self.entries.len(),
+            idle_entries: self.idle.len,
+            inflight: self.reads.inflight,
+            subscribers: self.subscribers,
+            deduplicated: self.reads.deduplicated,
+            evictions: self.idle.evictions,
+            expirations: self.idle.expirations,
         }
     }
 
@@ -318,9 +344,10 @@ impl Inner {
         command: C,
         now: Instant,
     ) -> HandleOutput<C::Output> {
-        let mut ctx = Transition::new(now);
+        let mut ctx = Transition::new(now, self.reads);
         let outcome = command.apply(self, &mut ctx);
         self.post_rules(&mut ctx);
+        self.reads = ctx.reads;
         self.flush_notifies(&mut ctx);
         HandleOutput {
             outcome,
