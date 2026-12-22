@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use super::{Shared, SwrClient};
+use super::SwrClient;
 use crate::machine::{Event, MutationResult, MutationToken, Outcome};
 use crate::{CacheWrite, ErasedValue, IntoQueryKey, MaybeSend, MaybeSync, MutateOptions, QueryKey};
 
@@ -17,6 +17,11 @@ impl SwrClient {
     /// and `revalidate`. `Ok(None)` and `populate: false` leave an optimistic
     /// value visible but not fresh. For independent write and read types use
     /// [`Binding::mutate`](crate::Binding::mutate).
+    ///
+    /// # Errors
+    ///
+    /// Returns the mutation future's error in an [`Arc`], even if another
+    /// write has superseded this mutation.
     pub async fn mutate<K, T, E, Fut>(
         &self,
         key: K,
@@ -66,7 +71,9 @@ impl<'a> MutationGuard<'a> {
         opts: MutateOptions<T>,
     ) -> Self {
         let optimistic = opts.optimistic.map(|data| Arc::new(data) as ErasedValue);
-        let outcome = Shared::dispatch(&client.shared, Event::MutateBegin { key, optimistic });
+        let outcome = client
+            .shared
+            .dispatch(Event::MutateBegin { key, optimistic });
         let Outcome::Mutation(token) = outcome else {
             unreachable!("MutateBegin events yield Mutation outcomes");
         };
@@ -84,14 +91,11 @@ impl<'a> MutationGuard<'a> {
 
     fn end(&mut self, result: MutationResult) {
         if let Some(token) = self.token.take() {
-            Shared::dispatch(
-                &self.client.shared,
-                Event::MutateEnd {
-                    token,
-                    result,
-                    revalidate: self.revalidate,
-                },
-            );
+            self.client.shared.dispatch(Event::MutateEnd {
+                token,
+                result,
+                revalidate: self.revalidate,
+            });
         }
     }
 }

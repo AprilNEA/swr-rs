@@ -1,9 +1,8 @@
 //! The sans-io state machine `Inner`.
 //!
-//! `Inner` is pure and synchronous: events in, state changes plus [`Effect`]s
-//! out. It never awaits, spawns, runs callbacks, or sends on the watch channel
-//! — the async shell in [`crate::client`] executes the effects outside the
-//! lock.
+//! `Inner` handles events synchronously and returns [`Effect`]s. The async
+//! shell in [`crate::client`] runs loaders, publishes snapshots, and schedules
+//! timers outside the lock. Structural sharing compares values under the lock.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -13,199 +12,23 @@ use tokio::sync::{oneshot, watch};
 
 use crate::erased::{ErasedCompare, ErasedFetcher, ErasedValue};
 use crate::key::QueryKey;
-use crate::options::{QueryOptions, ReadPolicy, SwrEvent};
+use crate::options::QueryOptions;
 use crate::snapshot::Snapshot;
 use crate::{CancellationPolicy, Instant};
 
-#[cfg(test)]
-mod proptests;
+mod event;
+mod lifecycle;
+mod read;
 #[cfg(test)]
 mod tests;
 mod write;
 
+pub(crate) use event::{Effect, Event, HandleOutput, Outcome, ReadOutcome, Registration};
+use event::{Flight, TimerKind};
+use read::Revalidation;
 pub(crate) use write::{Invalidation, MutationResult, MutationToken};
 
-/// Timer classes scheduled by the machine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TimerKind {
-    /// Entry removal countdown.
-    Gc,
-    /// Background refresh tick.
-    Refresh,
-}
-
-/// Input events.
-pub(crate) enum Event {
-    /// The read path of `fetch()`. Only network-capable reads replace a fetcher.
-    Read {
-        key: QueryKey,
-        policy: ReadPolicy,
-        fetcher: Option<ErasedFetcher>,
-        /// Structural-sharing comparator; a provided one replaces the
-        /// stored one, `None` leaves it untouched.
-        compare: Option<ErasedCompare>,
-        opts: QueryOptions,
-    },
-    /// A `QueryHandle` is being created. `fetcher: None` is an observer-only
-    /// subscription: it watches the entry without storing a fetcher.
-    Subscribe {
-        key: QueryKey,
-        fetcher: Option<ErasedFetcher>,
-        /// Structural-sharing comparator; a provided one replaces the
-        /// stored one, `None` leaves it untouched.
-        compare: Option<ErasedCompare>,
-        opts: QueryOptions,
-    },
-    /// A `QueryHandle` was dropped. `sub_id` identifies which subscriber's
-    /// options leave the aggregate.
-    Unsubscribe { key: QueryKey, sub_id: u64 },
-    /// A direct read stopped waiting, possibly after its entry was rebuilt.
-    WaiterDropped { key: QueryKey, incarnation: u64 },
-    /// A waiting read needs another flight, without adding background intent.
-    WaitPoke { key: QueryKey },
-    /// Manual revalidation (`handle.revalidate()` / `client.revalidate(key)`).
-    RevalidateRequested { key: QueryKey },
-    /// A fetch task finished successfully.
-    CommitOk {
-        key: QueryKey,
-        /// Entry incarnation the flight belongs to.
-        incarnation: u64,
-        seq: u64,
-        value: ErasedValue,
-    },
-    /// A fetch task failed.
-    CommitErr {
-        key: QueryKey,
-        /// Entry incarnation the flight belongs to.
-        incarnation: u64,
-        seq: u64,
-        error: ErasedValue,
-    },
-    /// Synchronous local write (`client.set`).
-    MutateSet { key: QueryKey, value: ErasedValue },
-    /// An async mutation begins; yields a [`MutationToken`].
-    MutateBegin {
-        key: QueryKey,
-        optimistic: Option<ErasedValue>,
-    },
-    /// A mutation finished or its future was dropped. Only the latest
-    /// ticket can change cache data or decide on a closing revalidation.
-    MutateEnd {
-        token: MutationToken,
-        result: MutationResult,
-        revalidate: bool,
-    },
-    /// Mark one entry, one resource family, or a cross-type prefix stale.
-    Invalidate(Invalidation),
-    /// Environment event broadcast (focus / online).
-    Broadcast { ev: SwrEvent },
-    /// A scheduled timer fired. Stale generations are ignored.
-    TimerFired {
-        key: QueryKey,
-        kind: TimerKind,
-        generation: u64,
-    },
-}
-
-/// Output side effects. Executed strictly in order, outside the
-/// lock.
-pub(crate) enum Effect {
-    /// Spawn a task running the stored fetcher; its result comes back
-    /// as `CommitOk`/`CommitErr`.
-    StartFetch {
-        key: QueryKey,
-        /// Entry incarnation, echoed back by the commit events.
-        incarnation: u64,
-        seq: u64,
-        fetcher: ErasedFetcher,
-        cancel: Option<oneshot::Receiver<()>>,
-    },
-    /// Drop a retired flight signal outside the state lock. A pending task
-    /// observes channel closure and aborts; a completed task needs no message.
-    ReleaseFetchSignal(oneshot::Sender<()>),
-    /// Send a fresh snapshot on the entry's watch channel, outside the lock
-    ///. At most one per key per batch, after any
-    /// `StartFetch`.
-    Notify {
-        tx: Arc<watch::Sender<Snapshot>>,
-        snapshot: Snapshot,
-    },
-    /// Spawn: sleep until `at`, then feed `TimerFired { key, kind, generation }` back.
-    ScheduleTimer {
-        key: QueryKey,
-        kind: TimerKind,
-        at: Instant,
-        generation: u64,
-    },
-}
-
-impl std::fmt::Debug for Effect {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::StartFetch { key, seq, .. } => f
-                .debug_struct("StartFetch")
-                .field("key", key)
-                .field("seq", seq)
-                .finish_non_exhaustive(),
-            Self::ReleaseFetchSignal(_) => f.write_str("ReleaseFetchSignal"),
-            Self::Notify { snapshot, .. } => f
-                .debug_struct("Notify")
-                .field("snapshot", snapshot)
-                .finish_non_exhaustive(),
-            Self::ScheduleTimer {
-                key,
-                kind,
-                at,
-                generation,
-            } => f
-                .debug_struct("ScheduleTimer")
-                .field("key", key)
-                .field("kind", kind)
-                .field("at", at)
-                .field("generation", generation)
-                .finish(),
-        }
-    }
-}
-
-/// What a `Read` returns to the caller.
-pub(crate) enum ReadOutcome {
-    /// A snapshot the caller can use immediately.
-    Ready(Snapshot),
-    /// Enter the wait loop until `data_seq >= target` or
-    /// `error_seq >= target`.
-    Wait {
-        target: u64,
-        /// Present only when consumer cancellation is enabled.
-        incarnation: Option<u64>,
-        rx: watch::Receiver<Snapshot>,
-    },
-    /// Nothing cached and no fetcher to run.
-    NoFetcher,
-}
-
-/// Per-event return value for the caller (the tables' "返回" column).
-pub(crate) enum Outcome {
-    /// Nothing to return.
-    None,
-    /// Result of a `Read`.
-    Read(ReadOutcome),
-    /// Result of a `Subscribe`.
-    Subscribed {
-        sub_id: u64,
-        rx: watch::Receiver<Snapshot>,
-    },
-    /// Result of a `MutateBegin`.
-    Mutation(MutationToken),
-}
-
-/// Result of one [`Inner::handle`] call.
-pub(crate) struct HandleOutput {
-    pub outcome: Outcome,
-    pub effects: Vec<Effect>,
-}
-
-/// Option aggregation across active subscribers plus the latest read (OPT-*).
+/// Option aggregation across active subscribers plus the latest read.
 #[derive(Default)]
 struct EntryOptions {
     subs: HashMap<u64, QueryOptions>,
@@ -263,10 +86,8 @@ impl EntryOptions {
 
 /// One cache entry.
 struct EntryCore {
-    /// Distinguishes this entry from earlier incarnations under the same key
-    ///: per-entry seqs restart at 0 after GC removal, so a
-    /// discarded old-incarnation flight could otherwise alias a new flight's
-    /// seq and commit into the wrong incarnation.
+    /// Distinguishes this entry from earlier entries under the same key.
+    /// After GC, a late response may have the same sequence as a new flight.
     incarnation: u64,
 
     // ---- committed values (independent of the display overlay) ----
@@ -291,7 +112,6 @@ struct EntryCore {
     revalidate_after_mutation: bool,
 
     // ---- lifecycle ----
-    subscribers: usize,
     gc_gen: u64,
     refresh_gen: u64,
     /// Focus-triggered revalidation is suppressed until this instant
@@ -314,7 +134,7 @@ struct EntryCore {
 
 impl EntryCore {
     fn new(incarnation: u64, cancellation_policy: CancellationPolicy) -> Self {
-        let (tx, _rx) = watch::channel(Snapshot::empty());
+        let (tx, _) = watch::channel(Snapshot::empty());
         Self {
             incarnation,
             data: None,
@@ -332,7 +152,6 @@ impl EntryCore {
             invalidated_at: None,
             optimistic: None,
             revalidate_after_mutation: false,
-            subscribers: 0,
             gc_gen: 0,
             refresh_gen: 0,
             focus_blocked_until: None,
@@ -344,12 +163,11 @@ impl EntryCore {
         }
     }
 
-    /// `start_fetch!` precondition.
     fn can_start_fetch(&self) -> bool {
         self.fetcher.is_some() && self.mutation_active == 0 && self.inflight.is_none()
     }
 
-    /// `is_stale`. An unrepresentable deadline (`updated_at +
+    /// An unrepresentable deadline (`updated_at +
     /// stale_time` overflows, e.g. `QueryOptions::immutable()`) means the
     /// entry never goes stale by time.
     fn is_stale(&self, stale_time: Duration, now: Instant) -> bool {
@@ -361,19 +179,18 @@ impl EntryCore {
             })
     }
 
-    /// `active`.
     fn is_active(&self) -> bool {
-        self.subscribers > 0
+        !self.opts.subs.is_empty()
     }
 
-    /// `discard_flight!`: a future commit of the old flight is now dropped as stale.
-    fn discard_flight(&mut self, ctx: &mut Ctx) {
+    /// Fence off a late result and release the cancellation signal outside the lock.
+    fn discard_flight(&mut self, ctx: &mut Transition) {
         self.seq += 1;
         self.inflight = None;
         self.release_signal(ctx);
     }
 
-    fn release_signal(&mut self, ctx: &mut Ctx) {
+    fn release_signal(&mut self, ctx: &mut Transition) {
         if let Some(cancel) = self.cancel.take() {
             ctx.effects.push(Effect::ReleaseFetchSignal(cancel));
         }
@@ -386,7 +203,7 @@ impl EntryCore {
 
     /// Entry is idle: eligible for the GC countdown.
     fn is_quiescent(&self) -> bool {
-        self.subscribers == 0
+        !self.is_active()
             && self.waiters == 0
             && self.mutation_active == 0
             && self.inflight.is_none()
@@ -412,41 +229,9 @@ impl EntryCore {
     }
 }
 
-/// `start_fetch!`: consume a seq, mark it in flight, emit `StartFetch`.
-///
-/// Also clears `invalidated_at`: the started fetch is the one converging the
-/// invalidation, and its own commit must find the flag already cleared (the
-/// mutation-closing revalidation makes the same move).
-fn start_fetch(e: &mut EntryCore, key: &QueryKey, ctx: &mut Ctx) -> u64 {
-    debug_assert!(e.can_start_fetch(), "start_fetch! precondition violated");
-    e.seq += 1;
-    e.inflight = Some(e.seq);
-    e.invalidated_at = None;
-    e.background_intent = e.subscribers == 0 && e.waiters == 0;
-    let cancel = if e.cancellation_policy == CancellationPolicy::CancelWhenUnused {
-        let (tx, rx) = oneshot::channel();
-        e.cancel = Some(tx);
-        Some(rx)
-    } else {
-        None
-    };
-    let fetcher = e
-        .fetcher
-        .clone()
-        .expect("start_fetch! precondition: fetcher present");
-    ctx.effects.push(Effect::StartFetch {
-        key: key.clone(),
-        incarnation: e.incarnation,
-        seq: e.seq,
-        fetcher,
-        cancel,
-    });
-    e.seq
-}
-
 /// Per-`handle()` working set: effects plus ordered, deduplicated key marks.
-#[derive(Default)]
-struct Ctx {
+struct Transition {
+    now: Instant,
     effects: Vec<Effect>,
     /// Keys needing a `Notify`; flushed as one merged send per key,
     /// after all `StartFetch` effects.
@@ -458,23 +243,33 @@ struct Ctx {
     refresh_changed: Vec<QueryKey>,
 }
 
-impl Ctx {
-    fn mark_notify(&mut self, key: &QueryKey) {
-        if !self.notify.contains(key) {
-            self.notify.push(key.clone());
+impl Transition {
+    fn new(now: Instant) -> Self {
+        Self {
+            now,
+            effects: Vec::new(),
+            notify: Vec::new(),
+            touched: Vec::new(),
+            refresh_changed: Vec::new(),
         }
+    }
+
+    fn mark(keys: &mut Vec<QueryKey>, key: &QueryKey) {
+        if !keys.contains(key) {
+            keys.push(key.clone());
+        }
+    }
+
+    fn mark_notify(&mut self, key: &QueryKey) {
+        Self::mark(&mut self.notify, key);
     }
 
     fn mark_touched(&mut self, key: &QueryKey) {
-        if !self.touched.contains(key) {
-            self.touched.push(key.clone());
-        }
+        Self::mark(&mut self.touched, key);
     }
 
     fn mark_refresh_changed(&mut self, key: &QueryKey) {
-        if !self.refresh_changed.contains(key) {
-            self.refresh_changed.push(key.clone());
-        }
+        Self::mark(&mut self.refresh_changed, key);
     }
 }
 
@@ -490,7 +285,7 @@ pub(crate) struct Inner {
 
 impl Inner {
     #[cfg(test)]
-    pub(crate) fn new(defaults: QueryOptions) -> Self {
+    fn new(defaults: QueryOptions) -> Self {
         Self::with_cancellation_policy(defaults, CancellationPolicy::KeepRunning)
     }
 
@@ -516,21 +311,10 @@ impl Inner {
     /// Pure and synchronous; the caller executes effects in order
     /// outside the lock.
     pub(crate) fn handle(&mut self, ev: Event, now: Instant) -> HandleOutput {
-        let mut ctx = Ctx::default();
+        let mut ctx = Transition::new(now);
         let outcome = match ev {
-            Event::Read {
-                key,
-                policy,
-                fetcher,
-                compare,
-                opts,
-            } => self.on_read(key, policy, fetcher, compare, opts, now, &mut ctx),
-            Event::Subscribe {
-                key,
-                fetcher,
-                compare,
-                opts,
-            } => self.on_subscribe(key, fetcher, compare, opts, now, &mut ctx),
+            Event::Read { query, policy } => Outcome::Read(self.on_read(query, policy, &mut ctx)),
+            Event::Subscribe(query) => self.on_subscribe(query, &mut ctx),
             Event::Unsubscribe { key, sub_id } => {
                 self.on_unsubscribe(&key, sub_id, &mut ctx);
                 Outcome::None
@@ -548,33 +332,19 @@ impl Inner {
                 Outcome::None
             }
             Event::WaitPoke { key } => {
-                self.on_revalidate_requested(&key, false, &mut ctx);
+                self.on_revalidate_requested(&key, Revalidation::Waiter, &mut ctx);
                 Outcome::None
             }
             Event::RevalidateRequested { key } => {
-                self.on_revalidate_requested(&key, true, &mut ctx);
+                self.on_revalidate_requested(&key, Revalidation::Manual, &mut ctx);
                 Outcome::None
             }
-            Event::CommitOk {
-                key,
-                incarnation,
-                seq,
-                value,
-            } => {
-                self.on_commit_ok(&key, incarnation, seq, value, now, &mut ctx);
-                Outcome::None
-            }
-            Event::CommitErr {
-                key,
-                incarnation,
-                seq,
-                error,
-            } => {
-                self.on_commit_err(&key, incarnation, seq, error, &mut ctx);
+            Event::Commit { flight, result } => {
+                self.on_commit(&flight, result, &mut ctx);
                 Outcome::None
             }
             Event::MutateSet { key, value } => {
-                self.on_mutate_set(key, value, now, &mut ctx);
+                self.on_mutate_set(&key, value, &mut ctx);
                 Outcome::None
             }
             Event::MutateBegin { key, optimistic } => {
@@ -585,7 +355,7 @@ impl Inner {
                 result,
                 revalidate,
             } => {
-                self.on_mutate_end(token, result, revalidate, now, &mut ctx);
+                self.on_mutate_end(token, result, revalidate, &mut ctx);
                 Outcome::None
             }
             Event::Invalidate(scope) => {
@@ -593,7 +363,7 @@ impl Inner {
                 Outcome::None
             }
             Event::Broadcast { ev } => {
-                self.on_broadcast(ev, now, &mut ctx);
+                self.on_broadcast(ev, &mut ctx);
                 Outcome::None
             }
             Event::TimerFired {
@@ -608,7 +378,7 @@ impl Inner {
                 Outcome::None
             }
         };
-        self.post_rules(now, &mut ctx);
+        self.post_rules(&mut ctx);
         self.flush_notifies(&mut ctx);
         HandleOutput {
             outcome,
@@ -618,432 +388,16 @@ impl Inner {
 
     /// Fetch-or-create with a fresh incarnation on insert.
     fn entry_or_create(&mut self, key: &QueryKey) -> &mut EntryCore {
-        if !self.entries.contains_key(key) {
+        self.entries.entry(key.clone()).or_insert_with(|| {
             let incarnation = self.next_incarnation;
             self.next_incarnation += 1;
-            self.entries.insert(
-                key.clone(),
-                EntryCore::new(incarnation, self.cancellation_policy),
-            );
-        }
-        self.entries.get_mut(key).expect("just ensured above")
-    }
-
-    /// The read path: cache-only, stale-while-revalidate, or ensure-fresh.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors the Event::Read payload; splitting it would obscure the read path"
-    )]
-    fn on_read(
-        &mut self,
-        key: QueryKey,
-        policy: ReadPolicy,
-        fetcher: Option<ErasedFetcher>,
-        compare: Option<ErasedCompare>,
-        opts: QueryOptions,
-        now: Instant,
-        ctx: &mut Ctx,
-    ) -> Outcome {
-        if policy == ReadPolicy::CacheOnly {
-            // A missing entry is *not* created.
-            let Some(e) = self.entries.get_mut(&key) else {
-                return Outcome::Read(ReadOutcome::Ready(Snapshot::empty()));
-            };
-            // Preserve first registration on an observer-only entry, but a
-            // cache read must not redirect an existing subscription's I/O.
-            if e.fetcher.is_none() {
-                e.fetcher = fetcher;
-                if compare.is_some() {
-                    e.compare = compare;
-                }
-            }
-            e.opts.last_touch_gc_time = Some(opts.gc_time);
-            ctx.mark_touched(&key);
-            return Outcome::Read(ReadOutcome::Ready(e.snapshot_now()));
-        }
-
-        // Create if missing; fetcher last-wins; record read opts.
-        let e = self.entry_or_create(&key);
-        if let Some(f) = fetcher {
-            e.fetcher = Some(f);
-        }
-        if let Some(c) = compare {
-            e.compare = Some(c);
-        }
-        e.opts.last_touch_gc_time = Some(opts.gc_time);
-        ctx.mark_touched(&key);
-
-        // A displayed overlay is an SWR hit, never a fresh hit. Both a
-        // missing value and a stale EnsureFresh read take the same wait path.
-        let stale = e.is_stale(opts.stale_time, now);
-        if e.displayed().is_some() && (!stale || policy == ReadPolicy::StaleWhileRevalidate) {
-            if stale && e.can_start_fetch() {
-                start_fetch(e, &key, ctx);
-                ctx.mark_notify(&key);
-            }
-            if policy == ReadPolicy::StaleWhileRevalidate && e.inflight.is_some() {
-                // Returning stale data immediately is explicit background intent,
-                // including when this read joins a subscriber-owned flight.
-                e.background_intent = true;
-            }
-            return Outcome::Read(ReadOutcome::Ready(e.snapshot_now()));
-        }
-        let incarnation = if e.cancellation_policy == CancellationPolicy::CancelWhenUnused {
-            e.waiters += 1;
-            e.gc_gen += 1;
-            Some(e.incarnation)
-        } else {
-            None
-        };
-        let target = if let Some(seq) = e.inflight {
-            seq
-        } else if e.can_start_fetch() {
-            ctx.mark_notify(&key);
-            start_fetch(e, &key, ctx)
-        } else if e.mutation_active > 0 {
-            // A previous writer may already have populated data at e.seq
-            // while a superseded mutation still holds the flight gate. That
-            // stale data must not immediately satisfy this new wait.
-            e.seq + 1
-        } else {
-            if incarnation.is_some() {
-                e.waiters -= 1;
-            }
-            return Outcome::Read(ReadOutcome::NoFetcher);
-        };
-        Outcome::Read(ReadOutcome::Wait {
-            target,
-            incarnation,
-            rx: e.tx.subscribe(),
+            EntryCore::new(incarnation, self.cancellation_policy)
         })
     }
 
-    /// A `QueryHandle` subscription is being created.
-    fn on_subscribe(
-        &mut self,
-        key: QueryKey,
-        fetcher: Option<ErasedFetcher>,
-        compare: Option<ErasedCompare>,
-        opts: QueryOptions,
-        now: Instant,
-        ctx: &mut Ctx,
-    ) -> Outcome {
-        let sub_id = self.next_sub_id;
-        self.next_sub_id += 1;
-        let e = self.entry_or_create(&key);
-        ctx.mark_touched(&key);
-        // Last-wins only when a fetcher is provided.
-        if let Some(f) = fetcher {
-            e.fetcher = Some(f);
-        }
-        if let Some(c) = compare {
-            e.compare = Some(c);
-        }
-        e.opts.last_touch_gc_time = Some(opts.gc_time);
-        let stale = e.is_stale(opts.stale_time, now);
-        e.opts.subs.insert(sub_id, opts);
-        // Count the subscriber; bumping gc_gen logically cancels any
-        // pending GC timer.
-        e.subscribers += 1;
-        e.gc_gen += 1;
-        ctx.mark_refresh_changed(&key);
-        // Missing or stale data starts a fetch when possible.
-        if (e.data.is_none() || stale) && e.can_start_fetch() {
-            start_fetch(e, &key, ctx);
-            ctx.mark_notify(&key);
-        }
-        // No extra Notify for the subscription itself: the watch channel's
-        // current value already is the snapshot.
-        Outcome::Subscribed {
-            sub_id,
-            rx: e.tx.subscribe(),
-        }
-    }
-
-    /// A `QueryHandle` was dropped.
-    fn on_unsubscribe(&mut self, key: &QueryKey, sub_id: u64, ctx: &mut Ctx) {
-        // Unknown keys are ignored.
-        let Some(e) = self.entries.get_mut(key) else {
-            return;
-        };
-        if e.opts.subs.remove(&sub_id).is_none() {
-            return;
-        }
-        e.subscribers -= 1;
-        ctx.mark_touched(key);
-        ctx.mark_refresh_changed(key);
-        // The GC and refresh post-rules do the rest.
-    }
-
-    /// A manual revalidation request.
-    fn on_revalidate_requested(&mut self, key: &QueryKey, manual: bool, ctx: &mut Ctx) {
-        // No entry or no fetcher — nothing to do.
-        let Some(e) = self.entries.get_mut(key) else {
-            return;
-        };
-        if e.fetcher.is_none() {
-            return;
-        }
-        ctx.mark_touched(key);
-        if manual && e.subscribers == 0 && e.inflight.is_some() {
-            e.background_intent = true;
-        }
-        // Deduplicate against an in-flight request or active mutation.
-        if e.inflight.is_some() || e.mutation_active > 0 {
-            return;
-        }
-        // Start the fetch.
-        start_fetch(e, key, ctx);
-        if manual && e.subscribers == 0 {
-            e.background_intent = true;
-        }
-        ctx.mark_notify(key);
-    }
-
-    /// A fetch task finished successfully.
-    fn on_commit_ok(
-        &mut self,
-        key: &QueryKey,
-        incarnation: u64,
-        seq: u64,
-        value: ErasedValue,
-        now: Instant,
-        ctx: &mut Ctx,
-    ) {
-        // Entry already GC'd — a legal race, drop silently.
-        let Some(e) = self.entries.get_mut(key) else {
-            return;
-        };
-        // A flight from an earlier incarnation of this key must
-        // not alias the rebuilt entry's seq space.
-        if e.incarnation != incarnation {
-            return;
-        }
-        // Mutations veto every fetch commit.
-        if e.mutation_active > 0 {
-            return;
-        }
-        // Out-of-order or interrupted response.
-        if e.inflight != Some(seq) {
-            return;
-        }
-        // The commit lands.
-        debug_assert_eq!(e.seq, seq, "inflight seq must equal the entry seq");
-        debug_assert!(
-            e.invalidated_at.is_none(),
-            "an invalidated flight cannot commit"
-        );
-        // structural sharing. When a comparator says the new
-        // value equals the current one, keep the old `Arc` (so subscribers can
-        // detect no-change via `Arc::ptr_eq`) and drop the new allocation.
-        // Everything else — data_seq, updated_at, the notify — advances
-        // exactly as without a comparator; skipping the notify would strand
-        // EnsureFresh waiters.
-        let unchanged = e
-            .compare
-            .as_ref()
-            .zip(e.data.as_ref())
-            .is_some_and(|(compare, old)| compare(old, &value));
-        if !unchanged {
-            e.data = Some(value);
-        }
-        e.data_seq = seq;
-        e.updated_at = Some(now);
-        e.error = None;
-        e.error_seq = 0;
-        e.inflight = None;
-        e.release_signal(ctx);
-        e.optimistic = None;
-        ctx.mark_touched(key);
-        ctx.mark_notify(key);
-        ctx.mark_refresh_changed(key);
-    }
-
-    /// A fetch task failed.
-    fn on_commit_err(
-        &mut self,
-        key: &QueryKey,
-        incarnation: u64,
-        seq: u64,
-        error: ErasedValue,
-        ctx: &mut Ctx,
-    ) {
-        // Same drop guards as the success commit, incarnation fence included.
-        let Some(e) = self.entries.get_mut(key) else {
-            return;
-        };
-        if e.incarnation != incarnation {
-            return;
-        }
-        if e.mutation_active > 0 {
-            return;
-        }
-        if e.inflight != Some(seq) {
-            return;
-        }
-        // Record the error; data and updated_at stay untouched.
-        e.error = Some(error);
-        e.error_seq = seq;
-        e.inflight = None;
-        e.release_signal(ctx);
-        ctx.mark_touched(key);
-        ctx.mark_notify(key);
-        ctx.mark_refresh_changed(key);
-    }
-
-    /// An environment event broadcast.
-    fn on_broadcast(&mut self, ev: SwrEvent, now: Instant, ctx: &mut Ctx) {
-        let default_stale = self.defaults.stale_time;
-        let default_throttle = self.defaults.focus_throttle;
-        let keys: Vec<QueryKey> = self.entries.keys().cloned().collect();
-        for key in keys {
-            let e = self
-                .entries
-                .get_mut(&key)
-                .expect("key collected from the table above");
-            // Every condition must hold.
-            if !e.is_active() {
-                continue;
-            }
-            let enabled = match ev {
-                SwrEvent::Focus => e.opts.any_on_focus(),
-                SwrEvent::Online => e.opts.any_on_online(),
-            };
-            if !enabled {
-                continue;
-            }
-            // focus events are throttled per entry; online
-            // events are not (mirrors SWR's focusThrottleInterval).
-            if ev == SwrEvent::Focus && e.focus_blocked_until.is_some_and(|until| now < until) {
-                continue;
-            }
-            if !e.is_stale(e.opts.min_stale_time(default_stale), now) {
-                continue;
-            }
-            if e.inflight.is_some() || e.mutation_active > 0 || e.fetcher.is_none() {
-                continue;
-            }
-            if ev == SwrEvent::Focus {
-                // Re-arm the throttle window on each accepted focus event.
-                e.focus_blocked_until =
-                    now.checked_add(e.opts.min_focus_throttle(default_throttle));
-            }
-            ctx.mark_touched(&key);
-            start_fetch(e, &key, ctx);
-            ctx.mark_notify(&key);
-        }
-    }
-
-    /// A GC timer fired.
-    fn on_timer_gc(&mut self, key: &QueryKey, generation: u64) {
-        // Missing entry or stale generation — ignore.
-        let Some(e) = self.entries.get(key) else {
-            return;
-        };
-        if generation != e.gc_gen {
-            return;
-        }
-        // Remove; dropping the watch sender closes every receiver.
-        if e.is_quiescent() {
-            self.entries.remove(key);
-        }
-        // Otherwise ignore.
-    }
-
-    /// A refresh timer fired.
-    fn on_timer_refresh(&mut self, key: &QueryKey, generation: u64, ctx: &mut Ctx) {
-        // Missing entry or stale generation — ignore.
-        let Some(e) = self.entries.get_mut(key) else {
-            return;
-        };
-        if generation != e.refresh_gen {
-            return;
-        }
-        // No subscribers — natural stop.
-        if e.subscribers == 0 {
-            return;
-        }
-        // Busy — only re-arm the next tick.
-        if e.inflight.is_some() || e.mutation_active > 0 {
-            ctx.mark_refresh_changed(key);
-            return;
-        }
-        // Refresh now, and re-arm the next tick.
-        if e.fetcher.is_some() {
-            ctx.mark_touched(key);
-            start_fetch(e, key, ctx);
-            ctx.mark_notify(key);
-        }
-        ctx.mark_refresh_changed(key);
-    }
-
-    /// GC and refresh post-rules, run after every event over the touched
-    /// entries.
-    fn post_rules(&mut self, now: Instant, ctx: &mut Ctx) {
-        let default_gc = self.defaults.gc_time;
-        // quiescent entries (re)start the GC countdown. An in-flight
-        // request defers scheduling until its commit lands.
-        let touched = std::mem::take(&mut ctx.touched);
-        for key in &touched {
-            let Some(e) = self.entries.get_mut(key) else {
-                continue;
-            };
-            if e.cancellation_policy == CancellationPolicy::CancelWhenUnused
-                && e.inflight.is_some()
-                && !e.background_intent
-                && e.subscribers == 0
-                && e.waiters == 0
-            {
-                e.discard_flight(ctx);
-                // The aborted refresh did not establish freshness. Keep stale
-                // data and errors untouched; cancellation is not a fetch error.
-                e.invalidated_at = Some(e.seq);
-                ctx.mark_notify(key);
-            }
-            if e.is_quiescent() {
-                e.gc_gen += 1;
-                // An unrepresentable deadline (huge gc_time) means: never
-                // collect — skip scheduling instead of overflowing.
-                if let Some(at) = now.checked_add(e.opts.gc_time(default_gc)) {
-                    ctx.effects.push(Effect::ScheduleTimer {
-                        key: key.clone(),
-                        kind: TimerKind::Gc,
-                        at,
-                        generation: e.gc_gen,
-                    });
-                }
-            }
-        }
-        // reschedule when the refresh basis changed.
-        let refresh = std::mem::take(&mut ctx.refresh_changed);
-        for key in &refresh {
-            let Some(e) = self.entries.get_mut(key) else {
-                continue;
-            };
-            if e.subscribers > 0 {
-                if let Some(at) = e
-                    .opts
-                    .refresh_interval()
-                    .and_then(|interval| now.checked_add(interval))
-                {
-                    e.refresh_gen += 1;
-                    ctx.effects.push(Effect::ScheduleTimer {
-                        key: key.clone(),
-                        kind: TimerKind::Refresh,
-                        at,
-                        generation: e.refresh_gen,
-                    });
-                }
-            } else {
-                // Natural expiry: no reschedule, just invalidate old timers.
-                e.refresh_gen += 1;
-            }
-        }
-    }
-
-    /// append one merged `Notify` per marked key, after every
+    /// Append one merged `Notify` per marked key, after every
     /// `StartFetch` in the batch.
-    fn flush_notifies(&mut self, ctx: &mut Ctx) {
+    fn flush_notifies(&mut self, ctx: &mut Transition) {
         for key in std::mem::take(&mut ctx.notify) {
             let Some(e) = self.entries.get_mut(&key) else {
                 continue;

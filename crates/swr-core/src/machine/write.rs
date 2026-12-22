@@ -3,9 +3,9 @@
 
 use std::any::TypeId;
 
-use super::{Ctx, EntryCore, Inner, Outcome, start_fetch};
+use super::{EntryCore, Inner, Outcome, Transition};
 use crate::erased::ErasedValue;
-use crate::{CacheWrite, Instant, QueryKey, Segment};
+use crate::{CacheWrite, QueryKey, Segment};
 
 /// Every begin takes a ticket, including writes without an optimistic value.
 #[derive(Debug)]
@@ -34,17 +34,32 @@ pub(crate) enum Invalidation {
 }
 
 impl EntryCore {
-    fn local_write(&mut self, value: ErasedValue, now: Instant, ctx: &mut Ctx) {
+    fn invalidate(&mut self, key: &QueryKey, ctx: &mut Transition) {
+        ctx.mark_touched(key);
+        self.invalidated_at = Some(self.seq);
+        if self.mutation_active > 0 {
+            return;
+        }
+        if self.inflight.is_some() {
+            self.discard_flight(ctx);
+        }
+        if self.is_active() && self.can_start_fetch() {
+            self.start_fetch(key, ctx);
+        }
+        ctx.mark_notify(key);
+    }
+
+    fn local_write(&mut self, value: ErasedValue, ctx: &mut Transition) {
         self.discard_flight(ctx);
         self.optimistic = None;
         self.data = Some(value);
         self.data_seq = self.seq;
-        self.updated_at = Some(now);
+        self.updated_at = Some(ctx.now);
         self.error = None;
         self.error_seq = 0;
     }
 
-    fn apply_mutation(&mut self, result: MutationResult, now: Instant, ctx: &mut Ctx) {
+    fn apply_mutation(&mut self, result: MutationResult, ctx: &mut Transition) {
         match result {
             MutationResult::Write(CacheWrite::Replace(value)) => {
                 // Population supersedes old dirtiness, not an invalidation
@@ -52,7 +67,7 @@ impl EntryCore {
                 if self.invalidated_at != Some(self.seq) {
                     self.invalidated_at = None;
                 }
-                self.local_write(value, now, ctx);
+                self.local_write(value, ctx);
             }
             MutationResult::Write(CacheWrite::KeepCommitted) => self.optimistic = None,
             MutationResult::Write(CacheWrite::Invalidate) => {
@@ -77,24 +92,23 @@ impl EntryCore {
 impl Inner {
     pub(super) fn on_mutate_set(
         &mut self,
-        key: QueryKey,
+        key: &QueryKey,
         value: ErasedValue,
-        now: Instant,
-        ctx: &mut Ctx,
+        ctx: &mut Transition,
     ) {
-        let e = self.entry_or_create(&key);
-        e.local_write(value, now, ctx);
+        let e = self.entry_or_create(key);
+        e.local_write(value, ctx);
         e.invalidated_at = None;
         e.revalidate_after_mutation = false;
-        ctx.mark_touched(&key);
-        ctx.mark_notify(&key);
+        ctx.mark_touched(key);
+        ctx.mark_notify(key);
     }
 
     pub(super) fn on_mutate_begin(
         &mut self,
         key: QueryKey,
         optimistic: Option<ErasedValue>,
-        ctx: &mut Ctx,
+        ctx: &mut Transition,
     ) -> Outcome {
         let e = self.entry_or_create(&key);
         e.mutation_active += 1;
@@ -117,20 +131,23 @@ impl Inner {
         token: MutationToken,
         result: MutationResult,
         revalidate: bool,
-        now: Instant,
-        ctx: &mut Ctx,
+        ctx: &mut Transition,
     ) {
-        let key = &token.key;
-        let Some(e) = self.entries.get_mut(key) else {
+        let MutationToken {
+            key,
+            incarnation,
+            seq,
+        } = token;
+        let Some(e) = self.entries.get_mut(&key) else {
             return;
         };
-        if e.incarnation != token.incarnation {
+        if e.incarnation != incarnation {
             return;
         }
         // A ticket is owned by exactly one future and consumed exactly once.
         e.mutation_active -= 1;
-        if token.seq == e.seq {
-            e.apply_mutation(result, now, ctx);
+        if seq == e.seq {
+            e.apply_mutation(result, ctx);
             e.revalidate_after_mutation = revalidate;
         }
         // A superseded future can be the last one out. It releases the gate,
@@ -138,50 +155,35 @@ impl Inner {
         if e.mutation_active == 0 {
             let requested = std::mem::take(&mut e.revalidate_after_mutation);
             if (requested || (e.invalidated_at.is_some() && e.is_active())) && e.can_start_fetch() {
-                start_fetch(e, key, ctx);
+                e.start_fetch(&key, ctx);
                 if requested && !e.is_active() {
                     e.background_intent = true;
                 }
             }
         }
-        ctx.mark_touched(key);
-        ctx.mark_notify(key);
+        ctx.mark_touched(&key);
+        ctx.mark_notify(&key);
     }
 
-    pub(super) fn on_invalidate(&mut self, scope: Invalidation, ctx: &mut Ctx) {
+    pub(super) fn on_invalidate(&mut self, scope: Invalidation, ctx: &mut Transition) {
         match scope {
             Invalidation::Exact(key) => {
                 if let Some(entry) = self.entries.get_mut(&key) {
-                    invalidate(entry, &key, ctx);
+                    entry.invalidate(&key, ctx);
                 }
             }
             Invalidation::Family(id) => self.invalidate_matching(|key| key.belongs_to(id), ctx),
             Invalidation::Prefix(prefix) => {
-                self.invalidate_matching(|key| key.matches_prefix(&prefix), ctx)
+                self.invalidate_matching(|key| key.matches_prefix(&prefix), ctx);
             }
         }
     }
 
-    fn invalidate_matching(&mut self, matches: impl Fn(&QueryKey) -> bool, ctx: &mut Ctx) {
+    fn invalidate_matching(&mut self, matches: impl Fn(&QueryKey) -> bool, ctx: &mut Transition) {
         for (key, entry) in &mut self.entries {
             if matches(key) {
-                invalidate(entry, key, ctx);
+                entry.invalidate(key, ctx);
             }
         }
     }
-}
-
-fn invalidate(e: &mut EntryCore, key: &QueryKey, ctx: &mut Ctx) {
-    ctx.mark_touched(key);
-    e.invalidated_at = Some(e.seq);
-    if e.mutation_active > 0 {
-        return;
-    }
-    if e.inflight.is_some() {
-        e.discard_flight(ctx);
-    }
-    if e.is_active() && e.can_start_fetch() {
-        start_fetch(e, key, ctx);
-    }
-    ctx.mark_notify(key);
 }

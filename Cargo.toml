@@ -22,7 +22,16 @@ readme = "README.md"
 keywords = ["swr", "cache", "async", "query", "revalidate"]
 categories = ["caching", "asynchronous"]
 
+[workspace.lints.rust]
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
 [workspace.dependencies]
+serde = "1.0.229"
+tokio = { version = "1.53.1", default-features = false }
+
 swr-core = { path = "crates/swr-core", version = "0.1.2" }
 swr-gpui = { path = "crates/swr-gpui", version = "0.1.3" }
 swr-gpui-pre = { path = "crates/swr-gpui-pre", version = "0.1.1" }

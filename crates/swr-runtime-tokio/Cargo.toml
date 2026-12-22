@@ -10,9 +10,12 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 swr-core.workspace = true
-tokio = { version = "1.53.1", features = ["rt", "time"] }
+tokio = { workspace = true, default-features = true, features = ["rt", "time"] }
 
 [dev-dependencies]
-tokio = { version = "1.53.1", features = ["rt", "macros", "time", "sync", "test-util"] }
+tokio = { workspace = true, default-features = true, features = ["rt", "macros", "time", "sync", "test-util"] }

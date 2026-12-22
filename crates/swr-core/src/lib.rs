@@ -23,7 +23,6 @@
 //! # }
 //! # async fn load_user(_id: u64) -> Result<String, String> { Ok(String::new()) }
 //! ```
-#![deny(missing_docs)]
 #![cfg_attr(
     target_arch = "wasm32",
     allow(
@@ -45,11 +44,6 @@ mod options;
 mod retry;
 mod runtime;
 mod snapshot;
-
-#[cfg(test)]
-mod cancellation_tests;
-#[cfg(test)]
-mod integration_tests;
 
 /// The one `Instant` used across the library. On native targets it
 /// is a zero-cost re-export of [`std::time::Instant`]; on `wasm32` it is

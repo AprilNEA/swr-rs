@@ -56,6 +56,7 @@ where
                 }
                 let mut request = pin!(load(key));
                 let result = poll_fn(|cx| {
+                    // Check cancellation first so a closed receiver never polls the load again.
                     if reply.poll_closed(cx).is_ready() {
                         return Poll::Ready(None);
                     }
@@ -63,6 +64,7 @@ where
                 })
                 .await;
                 if let Some(result) = result {
+                    // The receiver may have been dropped after the cancellation check.
                     let _ = reply.send(result);
                 }
             });

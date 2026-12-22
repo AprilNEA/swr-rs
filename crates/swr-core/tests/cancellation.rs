@@ -1,38 +1,20 @@
 //! Deterministic cancellation tests: manually poll callers and gate each flight.
 
-use std::collections::VecDeque;
-use std::future::{Future, poll_fn};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
-use parking_lot::Mutex;
+use swr_core::{
+    CancellationPolicy, Fetcher, IntoSegments, MutateOptions, QueryOptions, ReadPolicy,
+    RemoteResource, Resource, Retry, RetryPolicy, SwrClient,
+};
 use tokio::sync::oneshot;
 
-use crate::{
-    CancellationPolicy, Instant, QueryKey, QueryOptions, ReadPolicy, RemoteResource, Resource,
-    Retry, RetryPolicy, Runtime, RuntimeFuture, SwrClient, WeakSwrClient,
-};
+mod common;
+mod loader;
 
-struct TestRuntime;
-
-impl Runtime for TestRuntime {
-    fn now(&self) -> Instant {
-        tokio::time::Instant::now().into_std()
-    }
-
-    fn spawn(&self, future: RuntimeFuture) {
-        tokio::spawn(future);
-    }
-
-    fn sleep_until(&self, at: Instant) -> RuntimeFuture {
-        Box::pin(async move {
-            tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
-        })
-    }
-}
+use common::TestRuntime;
+use loader::{Loader, pending, settle};
 
 fn client(policy: CancellationPolicy) -> SwrClient {
     SwrClient::builder()
@@ -48,102 +30,6 @@ fn options() -> QueryOptions {
     }
 }
 
-type ReadGate = oneshot::Receiver<Result<u32, String>>;
-
-#[derive(Clone)]
-struct Loader {
-    gates: Arc<Mutex<VecDeque<ReadGate>>>,
-    started: Arc<AtomicU32>,
-    dropped: Arc<AtomicU32>,
-    client: WeakSwrClient,
-}
-
-impl Loader {
-    fn new(client: &SwrClient) -> Self {
-        Self {
-            gates: Arc::default(),
-            started: Arc::default(),
-            dropped: Arc::default(),
-            client: client.downgrade(),
-        }
-    }
-
-    fn gate(&self) -> oneshot::Sender<Result<u32, String>> {
-        let (tx, rx) = oneshot::channel();
-        self.gates.lock().push_back(rx);
-        tx
-    }
-
-    fn load(&self) -> Load {
-        self.started.fetch_add(1, Ordering::SeqCst);
-        Load {
-            gate: self.gates.lock().pop_front().expect("gate for each flight"),
-            dropped: self.dropped.clone(),
-            client: self.client.clone(),
-        }
-    }
-
-    fn fetcher(&self) -> impl Fn(&'static str) -> Load + use<> {
-        let loader = self.clone();
-        move |_| loader.load()
-    }
-
-    fn starts(&self) -> u32 {
-        self.started.load(Ordering::SeqCst)
-    }
-
-    fn drops(&self) -> u32 {
-        self.dropped.load(Ordering::SeqCst)
-    }
-}
-
-struct Load {
-    gate: oneshot::Receiver<Result<u32, String>>,
-    dropped: Arc<AtomicU32>,
-    client: WeakSwrClient,
-}
-
-impl Future for Load {
-    type Output = Result<u32, String>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.gate)
-            .poll(cx)
-            .map(|result| result.expect("gate not abandoned before cancellation"))
-    }
-}
-
-impl Drop for Load {
-    fn drop(&mut self) {
-        // Re-entering the cache proves the underlying destructor is outside
-        // the state lock, including superseded-flight and late-drop paths.
-        if let Some(client) = self.client.upgrade() {
-            let _ = client.peek::<_, u32, String>("k");
-        }
-        self.dropped.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-async fn pending<F: Future>(future: Pin<&mut F>) {
-    let mut future = future;
-    poll_fn(|cx| {
-        assert!(
-            future.as_mut().poll(cx).is_pending(),
-            "caller still waiting"
-        );
-        Poll::Ready(())
-    })
-    .await;
-}
-
-async fn settle() {
-    // No wall-clock sleeps or automatic paused-clock advancement: each task
-    // gets enough turns to consume a signal and publish its final snapshot.
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
-}
-
 fn idle(client: &SwrClient) {
     let state = client.peek::<_, u32, String>("k").expect("cached entry");
     assert!(!state.is_validating);
@@ -156,7 +42,7 @@ async fn default_subscriber_flight_stays_detached() {
         CancellationPolicy::default(),
         CancellationPolicy::KeepRunning
     );
-    let client = SwrClient::new(Arc::new(TestRuntime));
+    let client = common::client();
     let loader = Loader::new(&client);
     let gate = loader.gate();
     let handle = client.subscribe("k", loader.fetcher(), options());
@@ -371,12 +257,9 @@ async fn canceled_refresh_preserves_stale_data_and_error_without_retry() {
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn cancellation_stops_retry_backoff_without_error_commit() {
-    let client = client(CancellationPolicy::CancelWhenUnused);
-    let attempts = Arc::new(AtomicU32::new(0));
-    let calls = attempts.clone();
-    let fetcher = Retry::new(
+fn retry_forever(attempts: &Arc<AtomicU32>) -> impl Fetcher<&'static str, u32, String> + use<> {
+    let calls = Arc::clone(attempts);
+    Retry::new(
         Arc::new(TestRuntime),
         move |_: &'static str| {
             calls.fetch_add(1, Ordering::SeqCst);
@@ -386,8 +269,14 @@ async fn cancellation_stops_retry_backoff_without_error_commit() {
             interval: Duration::from_secs(10),
             max_retries: None,
         },
-    );
-    let handle = client.subscribe("k", fetcher, options());
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_stops_retry_backoff_without_error_commit() {
+    let client = client(CancellationPolicy::CancelWhenUnused);
+    let attempts = Arc::new(AtomicU32::new(0));
+    let handle = client.subscribe("k", retry_forever(&attempts), options());
     settle().await;
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
     drop(handle);
@@ -406,7 +295,7 @@ impl Resource for Typed {
     type Data = u32;
     type ReadError = String;
 
-    fn segments(&self) -> impl crate::IntoSegments {
+    fn segments(&self) -> impl IntoSegments {
         "typed"
     }
 }
@@ -454,11 +343,11 @@ async fn wait_poke_after_mutation_remains_consumer_owned() {
     client
         .mutate::<_, u32, String, _>(
             "k",
-            crate::MutateOptions {
+            MutateOptions {
                 optimistic: None,
                 revalidate: false,
                 populate: false,
-                ..crate::MutateOptions::default()
+                ..MutateOptions::default()
             },
             async { Ok(None) },
         )
@@ -473,26 +362,6 @@ async fn wait_poke_after_mutation_remains_consumer_owned() {
     settle().await;
     idle(&client);
     assert_eq!(loader.drops(), 2);
-    assert!(fresh.send(Ok(2)).is_err());
-}
-
-#[tokio::test(start_paused = true)]
-async fn waiter_registration_survives_gc_rebuild_and_late_drop() {
-    let client = client(CancellationPolicy::CancelWhenUnused);
-    let loader = Loader::new(&client);
-    let old = loader.gate();
-    let mut waiter = Box::pin(client.fetch("k", loader.fetcher(), ReadPolicy::EnsureFresh));
-    pending(waiter.as_mut()).await;
-    settle().await;
-    client.force_remove(&QueryKey::new::<u32, String>("k"));
-    let fresh = loader.gate();
-    pending(waiter.as_mut()).await;
-    settle().await;
-    assert_eq!(loader.starts(), 2);
-    assert!(old.send(Ok(1)).is_err());
-    drop(waiter);
-    settle().await;
-    idle(&client);
     assert!(fresh.send(Ok(2)).is_err());
 }
 
@@ -522,9 +391,9 @@ async fn pending_mutation_is_not_canceled_by_last_subscriber() {
     let (tx, rx) = oneshot::channel();
     let mut mutation = Box::pin(client.mutate::<_, u32, String, _>(
         "k",
-        crate::MutateOptions {
+        MutateOptions {
             revalidate: false,
-            ..crate::MutateOptions::default()
+            ..MutateOptions::default()
         },
         async move {
             rx.await.unwrap();
@@ -607,19 +476,7 @@ async fn cancellation_keeps_preexisting_read_error_and_stale_value() {
 async fn direct_waiter_cancellation_also_stops_retry_backoff() {
     let client = client(CancellationPolicy::CancelWhenUnused);
     let attempts = Arc::new(AtomicU32::new(0));
-    let calls = attempts.clone();
-    let fetcher = Retry::new(
-        Arc::new(TestRuntime),
-        move |_: &'static str| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            std::future::ready(Err::<u32, String>("transient".into()))
-        },
-        RetryPolicy {
-            interval: Duration::from_secs(10),
-            max_retries: None,
-        },
-    );
-    let mut waiter = Box::pin(client.fetch("k", fetcher, ReadPolicy::EnsureFresh));
+    let mut waiter = Box::pin(client.fetch("k", retry_forever(&attempts), ReadPolicy::EnsureFresh));
     pending(waiter.as_mut()).await;
     settle().await;
     assert_eq!(attempts.load(Ordering::SeqCst), 1);

@@ -21,7 +21,7 @@ pub struct Snapshot {
     pub data_seq: u64,
     /// Whether the displayed data is an unconfirmed optimistic value.
     pub is_optimistic: bool,
-    /// Seq of the latest fetch `CommitErr`. Mutation errors never set this.
+    /// Sequence of the latest failed fetch. Mutation errors never set this.
     pub error_seq: u64,
     /// Seq of the in-flight request, if any.
     pub inflight: Option<u64>,
@@ -52,11 +52,13 @@ impl Snapshot {
     }
 
     /// A request is in flight (first load or background refresh).
+    #[must_use]
     pub fn is_validating(&self) -> bool {
         self.inflight.is_some()
     }
 
     /// First load: fetching with no data yet.
+    #[must_use]
     pub fn is_loading(&self) -> bool {
         self.is_validating() && self.data.is_none()
     }

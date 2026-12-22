@@ -10,10 +10,13 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 nsh-core = { version = "0.10.1", default-features = false }
 swr-core.workspace = true
-tokio = { version = "1.53.1", default-features = false, features = ["sync"] }
+tokio = { workspace = true, features = ["sync"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 swr-runtime-web.workspace = true

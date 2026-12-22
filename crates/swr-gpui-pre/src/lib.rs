@@ -40,7 +40,6 @@
 //!     }
 //! }
 //! ```
-#![deny(missing_docs)]
 
 use std::sync::Arc;
 

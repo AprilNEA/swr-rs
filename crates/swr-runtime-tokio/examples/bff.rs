@@ -37,13 +37,11 @@ async fn main() {
     };
     let upstream = |c: &Arc<AtomicU32>| c.load(Ordering::SeqCst);
 
+    let key: UserKey = ("user", 1);
+
     // 1. First read hits the upstream.
     let user = client
-        .fetch(
-            ("user", 1u64),
-            fetcher.clone(),
-            ReadPolicy::StaleWhileRevalidate,
-        )
+        .fetch(key, fetcher.clone(), ReadPolicy::StaleWhileRevalidate)
         .await
         .unwrap();
     println!(
@@ -53,11 +51,7 @@ async fn main() {
 
     // 2. An immediate second read is served from the cache.
     let user = client
-        .fetch(
-            ("user", 1u64),
-            fetcher.clone(),
-            ReadPolicy::StaleWhileRevalidate,
-        )
+        .fetch(key, fetcher.clone(), ReadPolicy::StaleWhileRevalidate)
         .await
         .unwrap();
     println!(
@@ -69,20 +63,13 @@ async fn main() {
     //    refreshes in the background; a subscriber observes the new value.
     tokio::time::sleep(Duration::from_millis(250)).await;
     let stale = client
-        .fetch(
-            ("user", 1u64),
-            fetcher.clone(),
-            ReadPolicy::StaleWhileRevalidate,
-        )
+        .fetch(key, fetcher.clone(), ReadPolicy::StaleWhileRevalidate)
         .await
         .unwrap();
     println!("stale read   -> {stale} (served instantly, refreshing behind the scenes)");
 
-    let mut handle = client.subscribe::<_, String, String, _>(
-        ("user", 1u64),
-        fetcher.clone(),
-        QueryOptions::default(),
-    );
+    let mut handle =
+        client.subscribe::<_, String, String, _>(key, fetcher.clone(), QueryOptions::default());
     while handle.snapshot().is_validating {
         handle.changed().await.unwrap();
     }
@@ -92,7 +79,7 @@ async fn main() {
     //    mutation result then populates the cache.
     let updated = client
         .mutate::<_, String, String, _>(
-            ("user", 1u64),
+            key,
             MutateOptions {
                 optimistic: Some("user-1 (saving...)".to_string()),
                 revalidate: false,

@@ -10,6 +10,9 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 swr-core.workspace = true
 gpui = { package = "gpui-pre", version = "0.3.4", default-features = false }

@@ -6,7 +6,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::key::QueryKey;
 use crate::marker::{MaybeSend, MaybeSync};
 
 /// Boxed future; `Send` on native targets (see [`MaybeSend`](crate::MaybeSend)).
@@ -28,11 +27,10 @@ pub type ErasedValue = Arc<dyn Any>;
 /// Type-erased fetcher stored per entry; last `read`/`subscribe` wins.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) type ErasedFetcher =
-    Arc<dyn Fn(QueryKey) -> BoxedFuture<Result<ErasedValue, ErasedValue>> + Send + Sync>;
+    Arc<dyn Fn() -> BoxedFuture<Result<ErasedValue, ErasedValue>> + Send + Sync>;
 /// Type-erased fetcher stored per entry; last `read`/`subscribe` wins.
 #[cfg(target_arch = "wasm32")]
-pub(crate) type ErasedFetcher =
-    Arc<dyn Fn(QueryKey) -> BoxedFuture<Result<ErasedValue, ErasedValue>>>;
+pub(crate) type ErasedFetcher = Arc<dyn Fn() -> BoxedFuture<Result<ErasedValue, ErasedValue>>>;
 
 /// Type-erased value comparator for structural sharing. Stored per
 /// entry; last provider wins, a call without one leaves the stored comparator

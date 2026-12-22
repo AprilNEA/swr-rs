@@ -28,8 +28,8 @@ impl<E: fmt::Display> fmt::Display for FetchError<E> {
 impl<E: Error + 'static> Error for FetchError<E> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Fetch(e) => Some(&**e),
-            _ => None,
+            Self::Fetch(error) => Some(error.as_ref()),
+            Self::Miss | Self::NoFetcher => None,
         }
     }
 }

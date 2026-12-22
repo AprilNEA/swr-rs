@@ -48,7 +48,6 @@
 //! # }
 //! # }
 //! ```
-#![deny(missing_docs)]
 
 #[cfg(any(
     all(feature = "tokio", not(target_arch = "wasm32")),

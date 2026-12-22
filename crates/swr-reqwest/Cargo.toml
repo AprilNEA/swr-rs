@@ -10,14 +10,17 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 swr-core.workspace = true
 # TLS backends are the application's choice; enable one via your own reqwest
 # dependency (feature unification applies it here too).
 reqwest = { version = "0.13.4", default-features = false, features = ["json"] }
-serde = "1.0.229"
+serde.workspace = true
 
 [dev-dependencies]
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { workspace = true, features = ["derive"] }
 swr = { path = "../swr" }
-tokio = { version = "1.53.1", features = ["rt", "macros", "net", "io-util", "time"] }
+tokio = { workspace = true, default-features = true, features = ["rt", "macros", "net", "io-util", "time"] }

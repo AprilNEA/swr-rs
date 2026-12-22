@@ -10,6 +10,9 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[lints]
+workspace = true
+
 # All dependencies are wasm32-only; on native targets the crate compiles to an
 # empty library (see the crate-level #![cfg]).
 [target.'cfg(target_arch = "wasm32")'.dependencies]

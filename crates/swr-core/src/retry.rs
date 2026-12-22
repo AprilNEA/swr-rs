@@ -60,7 +60,7 @@ pub struct Retry<F, E> {
     inner: Arc<F>,
     runtime: Arc<dyn Runtime>,
     policy: RetryPolicy,
-    should_retry: RetryPredicate<E>,
+    predicate: RetryPredicate<E>,
 }
 
 impl<F, E> Retry<F, E> {
@@ -71,14 +71,15 @@ impl<F, E> Retry<F, E> {
             inner: Arc::new(inner),
             runtime,
             policy,
-            should_retry: Arc::new(|_| true),
+            predicate: Arc::new(|_| true),
         }
     }
 
     /// Only retry errors matching `pred` — e.g. skip 4xx responses, which a
     /// retry cannot fix (SWR's default skips 404 the same way).
+    #[must_use = "retry_if returns a new fetcher with the predicate applied"]
     pub fn retry_if(mut self, pred: impl Fn(&E) -> bool + MaybeSend + MaybeSync + 'static) -> Self {
-        self.should_retry = Arc::new(pred);
+        self.predicate = Arc::new(pred);
         self
     }
 }
@@ -90,7 +91,7 @@ impl<F, E> Clone for Retry<F, E> {
             inner: Arc::clone(&self.inner),
             runtime: Arc::clone(&self.runtime),
             policy: self.policy.clone(),
-            should_retry: Arc::clone(&self.should_retry),
+            predicate: Arc::clone(&self.predicate),
         }
     }
 }
@@ -108,7 +109,7 @@ where
         let inner = Arc::clone(&self.inner);
         let runtime = Arc::clone(&self.runtime);
         let policy = self.policy.clone();
-        let should_retry = Arc::clone(&self.should_retry);
+        let predicate = Arc::clone(&self.predicate);
         Box::pin(async move {
             let mut attempt = 0u32;
             loop {
@@ -119,7 +120,7 @@ where
                     Err(error) => {
                         attempt += 1;
                         let exhausted = policy.max_retries.is_some_and(|max| attempt > max);
-                        if exhausted || !should_retry(&error) {
+                        if exhausted || !predicate(&error) {
                             return Err(error);
                         }
                     }

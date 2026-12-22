@@ -5,6 +5,20 @@ contains the full platform matrix.
 
 ## Core, runtimes, and HTTP
 
+Run `cargo test --locked -p swr-core` for the complete core suite, including
+doctests. To narrow the scope:
+
+```sh
+cargo test --locked -p swr-core --lib
+cargo test --locked -p swr-core --test client
+cargo test --locked -p swr-core --test cancellation
+```
+
+Keep tests that inspect private state or simulate forced eviction beside the
+implementation in `src/`. Public behavior belongs in `tests/`: the `client`
+target groups reads, subscriptions, mutations and retries, while `cancellation`
+controls individual requests to test what happens when consumers leave.
+
 The default `swr` dependency doesn't pull in a GUI. To test the workspace
 without any UI adapters, exclude them explicitly:
 

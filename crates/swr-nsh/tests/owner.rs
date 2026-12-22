@@ -1,3 +1,5 @@
+//! Owner-scoped loading, cancellation and teardown in the NSH engine.
+
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::cell::RefCell;

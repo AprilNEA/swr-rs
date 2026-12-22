@@ -5,8 +5,8 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use super::SwrClient;
 use super::mutation::MutationGuard;
-use super::{Shared, SwrClient};
 use crate::fetcher;
 use crate::machine::{Event, Invalidation, MutationResult};
 use crate::{
@@ -90,10 +90,9 @@ impl SwrClient {
     /// Invalidate every entry of `Q` in this client, across all parameters.
     /// Use [`Binding::invalidate`] to affect only one entry.
     pub fn invalidate_family<Q: Resource>(&self) {
-        Shared::dispatch(
-            &self.shared,
-            Event::Invalidate(Invalidation::Family(QueryKey::family::<Q>())),
-        );
+        self.shared.dispatch(Event::Invalidate(Invalidation::Family(
+            QueryKey::family::<Q>(),
+        )));
     }
 }
 
@@ -138,10 +137,9 @@ impl<Q: Resource> Binding<'_, Q> {
 
     /// Mark only this entry stale. Active entries with a loader refetch.
     pub fn invalidate(&self) {
-        Shared::dispatch(
-            &self.client.shared,
-            Event::Invalidate(Invalidation::Exact(self.key.clone())),
-        );
+        self.client
+            .shared
+            .dispatch(Event::Invalidate(Invalidation::Exact(self.key.clone())));
     }
 
     /// Run a write command with an optional optimistic overlay. A success
@@ -155,6 +153,10 @@ impl<Q: Resource> Binding<'_, Q> {
     ///     let _ = entry.mutate(None, async { Ok::<_, ()>(((), CacheWrite::Replace(12u64))) }).await;
     /// }
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// Propagates the command's write error without publishing it as a read error.
     pub async fn mutate<R, W>(
         &self,
         optimistic: Option<Q::Data>,
@@ -181,6 +183,10 @@ impl<Q: Resource> Binding<'_, Q> {
 
 impl<Q: RemoteResource> Binding<'_, Q> {
     /// Read using this resource's loader and the requested freshness policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`SwrClient::fetch`].
     pub async fn fetch(
         &self,
         policy: ReadPolicy,

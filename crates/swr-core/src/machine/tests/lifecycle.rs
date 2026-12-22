@@ -1,0 +1,306 @@
+use super::*;
+
+/// A new subscription bumps `gc_gen`, so the pending GC timer is ignored
+/// when it fires.
+#[test]
+fn gc_generation() {
+    let mut m = Machine::new();
+    let k = key("a");
+    let out = m.mutate_set(&k, 1);
+    assert_eq!(
+        timers(&out.effects, TimerKind::Gc).len(),
+        1,
+        "idle entry schedules GC"
+    );
+
+    let (sub, _) = m.subscribe(&k, QueryOptions::default());
+    let out = m.unsubscribe(&k, sub);
+    let gc = timers(&out.effects, TimerKind::Gc);
+    assert_eq!(gc.len(), 1);
+    let (at, generation) = gc[0];
+    assert_eq!(at, m.now + Duration::from_secs(300), "default gc_time");
+
+    m.subscribe(&k, QueryOptions::default());
+    let out = m.handle(Event::TimerFired {
+        key: k.clone(),
+        kind: TimerKind::Gc,
+        generation,
+    });
+    assert!(out.effects.is_empty());
+    assert!(
+        m.inner.entries.contains_key(&k),
+        "stale timer ignored; entry alive"
+    );
+}
+
+/// An in-flight request defers GC scheduling until its commit lands.
+#[test]
+fn gc_deferred_by_inflight() {
+    let mut m = Machine::new();
+    let k = key("a");
+    let (sub, out) = m.subscribe(&k, QueryOptions::default());
+    assert_eq!(start_fetch_seqs(&out.effects), [1]);
+
+    let out = m.unsubscribe(&k, sub);
+    assert!(
+        timers(&out.effects, TimerKind::Gc).is_empty(),
+        "inflight defers GC"
+    );
+
+    let out = m.commit_ok(&k, 1, 10);
+    assert_eq!(
+        timers(&out.effects, TimerKind::Gc).len(),
+        1,
+        "GC scheduled after commit"
+    );
+}
+
+/// Refresh interval aggregates to the min; the generation fences stale
+/// timers after all subscribers leave.
+#[test]
+fn refresh_lifecycle() {
+    let mut m = Machine::new();
+    let k = key("a");
+    let five = QueryOptions {
+        refresh_interval: Some(Duration::from_secs(5)),
+        ..QueryOptions::default()
+    };
+    let ten = QueryOptions {
+        refresh_interval: Some(Duration::from_secs(10)),
+        ..QueryOptions::default()
+    };
+
+    let (sub_a, out) = m.subscribe(&k, five);
+    let rf = timers(&out.effects, TimerKind::Refresh);
+    assert_eq!(rf.len(), 1);
+    assert_eq!(rf[0].0, m.now + Duration::from_secs(5));
+
+    let (sub_b, out) = m.subscribe(&k, ten);
+    let rf = timers(&out.effects, TimerKind::Refresh);
+    assert_eq!(rf.len(), 1);
+    assert_eq!(rf[0].0, m.now + Duration::from_secs(5), "min interval wins");
+
+    let out = m.unsubscribe(&k, sub_a);
+    let rf = timers(&out.effects, TimerKind::Refresh);
+    assert_eq!(rf.len(), 1);
+    assert_eq!(
+        rf[0].0,
+        m.now + Duration::from_secs(10),
+        "remaining subscriber's interval"
+    );
+    let live_gen = rf[0].1;
+
+    let out = m.unsubscribe(&k, sub_b);
+    assert!(
+        timers(&out.effects, TimerKind::Refresh).is_empty(),
+        "no subscribers, no reschedule"
+    );
+
+    let out = m.handle(Event::TimerFired {
+        key: k.clone(),
+        kind: TimerKind::Refresh,
+        generation: live_gen,
+    });
+    assert!(
+        out.effects.is_empty(),
+        "stale refresh timer fenced by generation"
+    );
+}
+
+/// Broadcasts only disturb active, stale, idle entries.
+#[test]
+fn broadcast_targets() {
+    let mut m = Machine::new();
+    let ka = key("fresh");
+    let kb = key("unsubscribed");
+    let kc = key("mutating");
+    let kd = key("stale");
+
+    let long_stale = QueryOptions {
+        stale_time: Duration::from_secs(100),
+        ..QueryOptions::default()
+    };
+    m.subscribe(&ka, long_stale);
+    m.commit_ok(&ka, 1, 1);
+
+    m.read(&kb, ReadPolicy::StaleWhileRevalidate);
+    m.commit_ok(&kb, 1, 2);
+
+    m.subscribe(&kc, QueryOptions::default());
+    m.commit_ok(&kc, 1, 3);
+    m.mutate_begin(&kc, None);
+
+    m.subscribe(&kd, QueryOptions::default());
+    m.commit_ok(&kd, 1, 4);
+
+    m.advance(Duration::from_secs(3));
+    let out = m.handle(Event::Broadcast {
+        ev: SwrEvent::Focus,
+    });
+    assert_eq!(
+        start_fetch_seqs(&out.effects).len(),
+        1,
+        "only the stale active entry"
+    );
+    assert!(m.entry(&ka).inflight.is_none(), "fresh entry untouched");
+    assert!(
+        m.entry(&kb).inflight.is_none(),
+        "unsubscribed entry untouched"
+    );
+    assert!(m.entry(&kc).inflight.is_none(), "mutating entry untouched");
+    assert!(
+        m.entry(&kd).inflight.is_some(),
+        "stale active entry refetches"
+    );
+}
+
+/// Focus revalidation is throttled per entry; online events and
+/// window expiry are not affected.
+#[test]
+fn focus_throttle() {
+    let mut m = Machine::new();
+    let k = key("a");
+    let eager = QueryOptions {
+        stale_time: Duration::ZERO,
+        focus_throttle: Duration::from_secs(5),
+        ..QueryOptions::default()
+    };
+    m.subscribe(&k, eager);
+    m.commit_ok(&k, 1, 1);
+
+    let out = m.handle(Event::Broadcast {
+        ev: SwrEvent::Focus,
+    });
+    assert_eq!(
+        start_fetch_seqs(&out.effects).len(),
+        1,
+        "first focus revalidates"
+    );
+    m.commit_ok(&k, 2, 2);
+
+    m.advance(Duration::from_secs(1));
+    let out = m.handle(Event::Broadcast {
+        ev: SwrEvent::Focus,
+    });
+    assert!(
+        start_fetch_seqs(&out.effects).is_empty(),
+        "focus throttled inside the window even though the entry is stale"
+    );
+
+    let out = m.handle(Event::Broadcast {
+        ev: SwrEvent::Online,
+    });
+    assert_eq!(
+        start_fetch_seqs(&out.effects).len(),
+        1,
+        "online is not throttled"
+    );
+    m.commit_ok(&k, 3, 3);
+
+    m.advance(Duration::from_secs(5));
+    let out = m.handle(Event::Broadcast {
+        ev: SwrEvent::Focus,
+    });
+    assert_eq!(
+        start_fetch_seqs(&out.effects).len(),
+        1,
+        "throttle window expired"
+    );
+}
+
+/// `QueryOptions::immutable()`: fresh forever, deaf to broadcasts, but manual
+/// revalidation still works.
+#[test]
+fn immutable_options() {
+    let mut m = Machine::new();
+    let k = key("a");
+    let (_, out) = m.subscribe(&k, QueryOptions::immutable());
+    assert_eq!(
+        start_fetch_seqs(&out.effects),
+        [1],
+        "first load still happens"
+    );
+    m.commit_ok(&k, 1, 1);
+
+    m.advance(Duration::from_secs(60 * 60 * 24 * 365));
+    let out = m.handle(Event::Read {
+        policy: ReadPolicy::StaleWhileRevalidate,
+        query: Registration {
+            key: k.clone(),
+            fetcher: Some(test_fetcher()),
+            compare: None,
+            opts: QueryOptions::immutable(),
+        },
+    });
+    assert!(
+        start_fetch_seqs(&out.effects).is_empty(),
+        "never stale by time"
+    );
+    assert_eq!(as_u32(ready_snapshot(&out).data.as_ref().expect("data")), 1);
+
+    let out = m.handle(Event::Broadcast {
+        ev: SwrEvent::Focus,
+    });
+    assert!(start_fetch_seqs(&out.effects).is_empty(), "focus ignored");
+    let out = m.handle(Event::Broadcast {
+        ev: SwrEvent::Online,
+    });
+    assert!(start_fetch_seqs(&out.effects).is_empty(), "online ignored");
+
+    let out = m.handle(Event::RevalidateRequested { key: k.clone() });
+    assert_eq!(
+        start_fetch_seqs(&out.effects).len(),
+        1,
+        "manual revalidate works"
+    );
+}
+
+/// After GC removal and rebuild, a commit from the previous
+/// incarnation is fenced even when its seq aliases the new flight's seq.
+#[test]
+fn cross_incarnation_commit_is_fenced() {
+    let mut m = Machine::new();
+    let k = key("a");
+
+    // Incarnation A: start flight seq 1, then a local write discards it —
+    // the fetch task keeps running detached.
+    let out = m.read(&k, ReadPolicy::StaleWhileRevalidate);
+    assert_eq!(start_fetch_seqs(&out.effects), [1]);
+    let old_incarnation = m.incarnation(&k);
+    let out = m.mutate_set(&k, 7);
+    // Entry is quiescent now; GC fires and removes it.
+    let (_, generation) = timers(&out.effects, TimerKind::Gc)[0];
+    m.advance(Duration::from_secs(301));
+    m.handle(Event::TimerFired {
+        key: k.clone(),
+        kind: TimerKind::Gc,
+        generation,
+    });
+    assert!(!m.inner.entries.contains_key(&k), "entry collected");
+
+    // Incarnation B: rebuilt entry restarts its seq space at 1.
+    let out = m.read(&k, ReadPolicy::StaleWhileRevalidate);
+    assert_eq!(start_fetch_seqs(&out.effects), [1], "seq space restarted");
+    let new_incarnation = m.incarnation(&k);
+    assert_ne!(old_incarnation, new_incarnation);
+
+    // The old incarnation's flight commits with the aliasing seq: fenced.
+    for result in [Ok(val(111)), Err(err("late failure"))] {
+        let out = m.handle(Event::Commit {
+            flight: Flight {
+                key: k.clone(),
+                incarnation: old_incarnation,
+                seq: 1,
+            },
+            result,
+        });
+        assert!(out.effects.is_empty(), "cross-incarnation commit dropped");
+        assert_eq!(m.data_u32(&k), None, "stale value must not land");
+        assert!(m.entry(&k).error.is_none());
+        assert_eq!(m.entry(&k).inflight, Some(1));
+    }
+
+    // The new incarnation's own commit applies normally.
+    m.commit_ok(&k, 1, 222);
+    assert_eq!(m.data_u32(&k), Some(222));
+}

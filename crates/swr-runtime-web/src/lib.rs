@@ -5,7 +5,6 @@
 //!
 //! On non-wasm targets this crate compiles to an empty library.
 #![cfg(target_arch = "wasm32")]
-#![deny(missing_docs)]
 
 use std::cell::RefCell;
 

@@ -44,17 +44,14 @@ where
         }
     }
 
-    /// The current state. Synchronous and lock-free: render paths are
-    /// never blocked by the state machine.
+    /// Read the current state without taking the state machine lock.
+    #[must_use]
     pub fn snapshot(&self) -> QueryState<T, E> {
         QueryState::from_snapshot(self.rx.borrow().clone())
     }
 
     /// Wait until the state changed since last seen. Watch semantics: only
     /// "changed" is guaranteed; intermediate states may be skipped.
-    ///
-    /// Returns `Err(Closed)` once the entry has been garbage-collected;
-    /// re-subscribe to keep observing the key.
     ///
     /// Observing many keys: one task per handle is the intended
     /// baseline. To multiplex N handles in a single task, race their
@@ -64,6 +61,10 @@ where
     /// for dynamic N, box the futures and race them with
     /// `futures::future::select_all` or a small `poll_fn` loop, then re-read
     /// `snapshot()` on whichever woke.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Closed`] when the entry or its client is gone.
     pub async fn changed(&mut self) -> Result<(), Closed> {
         self.rx.changed().await.map_err(|_| Closed)
     }
@@ -76,11 +77,13 @@ where
     /// A clonable refresh capability bound to this handle's client and key.
     ///
     /// It does not keep the client or subscription alive.
+    #[must_use]
     pub fn revalidator(&self) -> Revalidator {
         self.revalidator.clone()
     }
 
     /// The subscribed key.
+    #[must_use]
     pub fn key(&self) -> &QueryKey {
         self.revalidator.key()
     }
@@ -100,16 +103,14 @@ impl Revalidator {
     /// Request a revalidation (deduplicated against in-flight requests).
     pub fn revalidate(&self) {
         if let Some(shared) = self.shared.upgrade() {
-            Shared::dispatch(
-                &shared,
-                Event::RevalidateRequested {
-                    key: self.key.clone(),
-                },
-            );
+            shared.dispatch(Event::RevalidateRequested {
+                key: self.key.clone(),
+            });
         }
     }
 
     /// The query key targeted by this refresh capability.
+    #[must_use]
     pub fn key(&self) -> &QueryKey {
         &self.key
     }
@@ -130,6 +131,7 @@ impl<Q: crate::Resource> Observer<Q> {
     }
 
     /// The current state, read synchronously and without locking the state machine.
+    #[must_use]
     pub fn snapshot(&self) -> QueryState<Q::Data, Q::ReadError> {
         self.handle.snapshot()
     }
@@ -137,7 +139,11 @@ impl<Q: crate::Resource> Observer<Q> {
     /// Wait for a state change; intermediate states may be skipped.
     ///
     /// This is cancel-safe, with the same watch semantics as
-    /// [`QueryHandle::changed`]. Returns `Err(Closed)` when the entry is gone.
+    /// [`QueryHandle::changed`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Closed`] when the entry or its client is gone.
     pub async fn changed(&mut self) -> Result<(), Closed> {
         self.handle.changed().await
     }
@@ -146,13 +152,10 @@ impl<Q: crate::Resource> Observer<Q> {
 impl<T, E> Drop for QueryHandle<T, E> {
     fn drop(&mut self) {
         if let Some(shared) = self.revalidator.shared.upgrade() {
-            Shared::dispatch(
-                &shared,
-                Event::Unsubscribe {
-                    key: self.revalidator.key.clone(),
-                    sub_id: self.sub_id,
-                },
-            );
+            shared.dispatch(Event::Unsubscribe {
+                key: self.revalidator.key.clone(),
+                sub_id: self.sub_id,
+            });
         }
     }
 }

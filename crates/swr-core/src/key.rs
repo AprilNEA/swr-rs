@@ -72,13 +72,14 @@ impl QueryKey {
     }
 
     /// The ordered segments of this key.
+    #[must_use]
     pub fn segments(&self) -> &[Segment] {
         &self.segments
     }
 
     /// Prefix match on segments only; the type id is ignored.
     pub(crate) fn matches_prefix(&self, prefix: &[Segment]) -> bool {
-        self.segments.len() >= prefix.len() && self.segments[..prefix.len()] == *prefix
+        self.segments.starts_with(prefix)
     }
 }
 
@@ -188,25 +189,23 @@ impl IntoSegments for Vec<Segment> {
 }
 
 macro_rules! impl_tuple_segments {
-    ($($name:ident),+) => {
+    ($($name:ident : $index:tt),+) => {
         impl<$($name: IntoSegment),+> IntoSegments for ($($name,)+) {
             fn into_segments(self) -> Vec<Segment> {
-                #[allow(non_snake_case, reason = "tuple destructuring reuses the type parameter names")]
-                let ($($name,)+) = self;
-                vec![$($name.into_segment()),+]
+                vec![$(self.$index.into_segment()),+]
             }
         }
     };
 }
 
-impl_tuple_segments!(A);
-impl_tuple_segments!(A, B);
-impl_tuple_segments!(A, B, C);
-impl_tuple_segments!(A, B, C, D);
-impl_tuple_segments!(A, B, C, D, E);
-impl_tuple_segments!(A, B, C, D, E, F);
-impl_tuple_segments!(A, B, C, D, E, F, G);
-impl_tuple_segments!(A, B, C, D, E, F, G, H);
+impl_tuple_segments!(A: 0);
+impl_tuple_segments!(A: 0, B: 1);
+impl_tuple_segments!(A: 0, B: 1, C: 2);
+impl_tuple_segments!(A: 0, B: 1, C: 2, D: 3);
+impl_tuple_segments!(A: 0, B: 1, C: 2, D: 3, E: 4);
+impl_tuple_segments!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5);
+impl_tuple_segments!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6);
+impl_tuple_segments!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7);
 
 /// User-side key construction for the dynamic API. The client takes the
 /// segments from the result and always supplies the actual `(T, E)` identity.

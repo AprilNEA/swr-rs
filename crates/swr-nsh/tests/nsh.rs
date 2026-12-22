@@ -1,3 +1,5 @@
+//! Headless tests for query subscriptions and reactive updates.
+
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::future::pending;

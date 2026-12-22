@@ -24,7 +24,6 @@
 //! active subscription. A snapshot can contain both cached data and a refresh
 //! error. Ordinary loaders run outside NSH, even in the browser. Create an
 //! [`owner_fetcher`] in the shared owner for NSH's network stack or signals.
-#![deny(missing_docs)]
 
 use std::sync::Arc;
 

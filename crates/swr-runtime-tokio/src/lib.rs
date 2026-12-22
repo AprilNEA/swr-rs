@@ -1,5 +1,4 @@
 //! Tokio implementation of the [`swr_core::Runtime`] trait (native targets).
-#![deny(missing_docs)]
 
 use swr_core::{Instant, Runtime, RuntimeFuture};
 

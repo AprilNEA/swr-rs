@@ -43,7 +43,7 @@ async fn serve(respond: Responder) -> (String, Arc<AtomicU32>) {
                         Ok(n) => head.extend_from_slice(&chunk[..n]),
                     }
                 }
-                let head = String::from_utf8_lossy(&head).into_owned();
+                let head = String::from_utf8_lossy(&head);
                 let (status, body) = respond(&head);
                 let reason = if status == 200 { "OK" } else { "NO" };
                 let response = format!(

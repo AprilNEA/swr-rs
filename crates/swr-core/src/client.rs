@@ -1,9 +1,7 @@
 //! [`SwrClient`]: the public headless client and the async shell
 //! that executes the state machine's effects.
 
-use std::future::{Future, poll_fn};
 use std::sync::{Arc, Weak};
-use std::task::Poll;
 
 use parking_lot::Mutex;
 use tokio::sync::watch;
@@ -13,14 +11,17 @@ use crate::error::FetchError;
 use crate::fetcher::{self, Fetcher};
 use crate::handle::QueryHandle;
 use crate::key::{IntoKeyPrefix, IntoQueryKey, QueryKey};
-use crate::machine::{Effect, Event, HandleOutput, Inner, Invalidation, Outcome, ReadOutcome};
+use crate::machine::{Event, Inner, Invalidation, Outcome, ReadOutcome, Registration};
 use crate::marker::{MaybeSend, MaybeSync};
 use crate::options::{QueryOptions, ReadPolicy, SwrEvent};
 use crate::runtime::Runtime;
 use crate::snapshot::{QueryState, Snapshot};
 
+mod dispatch;
 mod mutation;
 mod resource;
+#[cfg(test)]
+mod tests;
 
 pub use resource::{Binding, RemoteResource, Resource};
 
@@ -43,117 +44,6 @@ pub(crate) struct Shared {
     defaults: QueryOptions,
 }
 
-impl Shared {
-    /// The event pipeline: lock → `handle()` → unlock → execute effects in
-    /// order. Effects never run under the lock, and
-    /// never re-enter it directly — spawned tasks feed follow-up
-    /// events through a fresh `dispatch`.
-    pub(crate) fn dispatch(shared: &Arc<Self>, ev: Event) -> Outcome {
-        let now = shared.runtime.now();
-        let HandleOutput { outcome, effects } = { shared.inner.lock().handle(ev, now) };
-        Self::run_effects(shared, effects);
-        outcome
-    }
-
-    fn run_effects(shared: &Arc<Self>, effects: Vec<Effect>) {
-        for effect in effects {
-            match effect {
-                Effect::StartFetch {
-                    key,
-                    incarnation,
-                    seq,
-                    fetcher,
-                    cancel,
-                } => {
-                    // The runtime task is detached. Opt-in flights watch their
-                    // own signal; default flights always finish independently
-                    // of their subscribers and direct waiters.
-                    let weak = Arc::downgrade(shared);
-                    shared.runtime.spawn(Box::pin(async move {
-                        // Construct and poll the underlying future only after
-                        // checking the per-flight signal, including the first poll.
-                        let load_key = key.clone();
-                        let load = async move { fetcher(load_key).await };
-                        let mut load = std::pin::pin!(load);
-                        let result = if let Some(mut cancel) = cancel {
-                            poll_fn(|cx| {
-                                if std::pin::Pin::new(&mut cancel).poll(cx).is_ready() {
-                                    return Poll::Ready(None);
-                                }
-                                load.as_mut().poll(cx).map(Some)
-                            })
-                            .await
-                        } else {
-                            Some(load.await)
-                        };
-                        let Some(result) = result else { return };
-                        let Some(shared) = weak.upgrade() else { return };
-                        let ev = match result {
-                            Ok(value) => Event::CommitOk {
-                                key,
-                                incarnation,
-                                seq,
-                                value,
-                            },
-                            Err(error) => Event::CommitErr {
-                                key,
-                                incarnation,
-                                seq,
-                                error,
-                            },
-                        };
-                        Shared::dispatch(&shared, ev);
-                    }));
-                }
-                Effect::ReleaseFetchSignal(signal) => {
-                    drop(signal);
-                }
-                Effect::Notify { tx, snapshot } => {
-                    // sent outside the lock. A commit racing ahead of
-                    // this send may already have published a newer snapshot;
-                    // the version guard keeps the channel monotonic.
-                    tx.send_if_modified(|current| {
-                        if snapshot.version > current.version {
-                            *current = snapshot;
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                }
-                Effect::ScheduleTimer {
-                    key,
-                    kind,
-                    at,
-                    generation,
-                } => {
-                    let weak = Arc::downgrade(shared);
-                    let runtime = Arc::clone(&shared.runtime);
-                    shared.runtime.spawn(Box::pin(async move {
-                        runtime.sleep_until(at).await;
-                        let Some(shared) = weak.upgrade() else { return };
-                        Shared::dispatch(
-                            &shared,
-                            Event::TimerFired {
-                                key,
-                                kind,
-                                generation,
-                            },
-                        );
-                    }));
-                }
-            }
-        }
-    }
-
-    /// Test hook: force-remove an entry, simulating a completed GC.
-    #[cfg(test)]
-    pub(crate) fn force_remove(&self, key: &QueryKey) {
-        let signal = self.inner.lock().remove_entry_for_test(key);
-        drop(signal);
-    }
-}
-
 /// The headless SWR client. Cheap to clone; all clones share one
 /// cache.
 #[derive(Clone)]
@@ -162,6 +52,7 @@ pub struct SwrClient {
 }
 
 /// Builder for [`SwrClient`], overriding the global default [`QueryOptions`].
+#[must_use = "call build to create a client with these options"]
 #[derive(Debug, Default)]
 pub struct SwrClientBuilder {
     defaults: QueryOptions,
@@ -217,6 +108,7 @@ pub struct WeakSwrClient {
 impl WeakSwrClient {
     /// Upgrade to a usable client. `None` once every strong [`SwrClient`]
     /// has been dropped.
+    #[must_use]
     pub fn upgrade(&self) -> Option<SwrClient> {
         self.shared.upgrade().map(|shared| SwrClient { shared })
     }
@@ -233,13 +125,10 @@ struct WaiterGuard {
 impl Drop for WaiterGuard {
     fn drop(&mut self) {
         if let Some(shared) = self.shared.upgrade() {
-            Shared::dispatch(
-                &shared,
-                Event::WaiterDropped {
-                    key: self.key.clone(),
-                    incarnation: self.incarnation,
-                },
-            );
+            shared.dispatch(Event::WaiterDropped {
+                key: self.key.clone(),
+                incarnation: self.incarnation,
+            });
         }
     }
 }
@@ -267,6 +156,7 @@ impl SwrClient {
     /// per call. The dependency graph between keys must stay acyclic — a key
     /// that (transitively) fetches itself parks as a never-completing flight
     /// (the core does not detect cycles; caller timeouts are the backstop).
+    #[must_use]
     pub fn downgrade(&self) -> WeakSwrClient {
         WeakSwrClient {
             shared: Arc::downgrade(&self.shared),
@@ -280,6 +170,11 @@ impl SwrClient {
     /// `tokio::time::timeout` or an equivalent if you need one. The fetch
     /// itself is detached by default. See [`CancellationPolicy`] to opt into
     /// aborting reads when their last consumer leaves.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FetchError::Miss`] for an empty cache-only read or
+    /// [`FetchError::Fetch`] when the requested data could not be loaded.
     pub async fn fetch<K, T, E, F>(
         &self,
         key: K,
@@ -305,7 +200,12 @@ impl SwrClient {
     /// value equals the cached one (per `T: PartialEq`) keep the existing
     /// `Arc`, so consumers can detect "content unchanged" with
     /// [`Arc::ptr_eq`]. Freshness, seq progression, and notifications are
-    /// unaffected.
+    /// unaffected. Equality runs under the cache lock, so `T::eq` must not
+    /// call back into the same cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::fetch`].
     pub async fn fetch_eq<K, T, E, F>(
         &self,
         key: K,
@@ -339,16 +239,15 @@ impl SwrClient {
         E: MaybeSend + MaybeSync + 'static,
     {
         loop {
-            let outcome = Shared::dispatch(
-                &self.shared,
-                Event::Read {
+            let outcome = self.shared.dispatch(Event::Read {
+                policy,
+                query: Registration {
                     key: query_key.clone(),
-                    policy,
-                    fetcher: Some(erased.clone()),
+                    fetcher: Some(Arc::clone(&erased)),
                     compare: compare.clone(),
                     opts: self.shared.defaults.clone(),
                 },
-            );
+            });
             let Outcome::Read(read) = outcome else {
                 unreachable!("Read events yield Read outcomes");
             };
@@ -370,19 +269,19 @@ impl SwrClient {
                         WaitOutcome::Error(error) => {
                             return Err(FetchError::Fetch(downcast_value(error)));
                         }
-                        // 5.6 ★: the entry was GC'd mid-wait. Re-issue the full
+                        // The entry was GC'd mid-wait. Re-issue the full
                         // read — the rebuilt entry restarts its seq space, so
                         // the old target must be replaced, not reused.
-                        WaitOutcome::Closed => continue,
+                        WaitOutcome::Closed => {}
                     }
                 }
             }
         }
     }
 
-    /// The wait loop. Depends only on the watch channel — never on the
-    /// `Inner` lock — and never busy-waits: each iteration either
-    /// returns or parks in `changed()`.
+    /// Wait for a committed result on the watch channel. Drop the snapshot
+    /// borrow before requesting another flight so dispatch can publish an
+    /// update immediately. No lock is held across `changed().await`.
     async fn wait(
         &self,
         mut rx: watch::Receiver<Snapshot>,
@@ -414,9 +313,8 @@ impl SwrClient {
                 snapshot.inflight.is_none() && !snapshot.is_mutating
             };
             if poke {
-                // idempotent poke (revalidation requests dedup); always fall through to
-                // the await — never re-check immediately.
-                Shared::dispatch(&self.shared, Event::WaitPoke { key: key.clone() });
+                // Revalidation deduplicates pokes. Always park before rechecking.
+                self.shared.dispatch(Event::WaitPoke { key: key.clone() });
             }
             if rx.changed().await.is_err() {
                 return WaitOutcome::Closed;
@@ -481,7 +379,8 @@ impl SwrClient {
     /// value equals the cached one (per `T: PartialEq`) keep the existing
     /// `Arc`. A subscriber can then skip rebuilding downstream views with an
     /// O(1) [`Arc::ptr_eq`] check on the snapshot data. Notifications still
-    /// fire on every commit; only the `Arc` identity is stabilized.
+    /// fire on every commit. As with [`Self::fetch_eq`], `T::eq` must not
+    /// call back into the same cache.
     pub fn subscribe_eq<K, T, E, F>(
         &self,
         key: K,
@@ -510,15 +409,12 @@ impl SwrClient {
         T: MaybeSend + MaybeSync + 'static,
         E: MaybeSend + MaybeSync + 'static,
     {
-        let outcome = Shared::dispatch(
-            &self.shared,
-            Event::Subscribe {
-                key: query_key.clone(),
-                fetcher,
-                compare,
-                opts,
-            },
-        );
+        let outcome = self.shared.dispatch(Event::Subscribe(Registration {
+            key: query_key.clone(),
+            fetcher,
+            compare,
+            opts,
+        }));
         let Outcome::Subscribed { sub_id, rx } = outcome else {
             unreachable!("Subscribe events yield Subscribed outcomes");
         };
@@ -538,16 +434,15 @@ impl SwrClient {
     }
 
     fn set_inner(&self, key: QueryKey, value: ErasedValue) {
-        Shared::dispatch(&self.shared, Event::MutateSet { key, value });
+        self.shared.dispatch(Event::MutateSet { key, value });
     }
 
     /// Mark every entry under `prefix` stale across types and resource families. Active entries
     /// refetch immediately; idle ones refetch on their next read.
     pub fn invalidate(&self, prefix: impl IntoKeyPrefix) {
-        Shared::dispatch(
-            &self.shared,
-            Event::Invalidate(Invalidation::Prefix(prefix.into_prefix())),
-        );
+        self.shared.dispatch(Event::Invalidate(Invalidation::Prefix(
+            prefix.into_prefix(),
+        )));
     }
 
     /// Request a revalidation for one key (deduplicated against in-flight
@@ -566,24 +461,19 @@ impl SwrClient {
     /// erased key. Safe without type parameters: revalidation never touches
     /// typed values.
     pub fn revalidate_key(&self, key: QueryKey) {
-        Shared::dispatch(&self.shared, Event::RevalidateRequested { key });
+        self.shared.dispatch(Event::RevalidateRequested { key });
     }
 
     /// Feed an environment event (browser focus, connectivity, ...) from the
     /// host.
     pub fn broadcast(&self, ev: SwrEvent) {
-        Shared::dispatch(&self.shared, Event::Broadcast { ev });
+        self.shared.dispatch(Event::Broadcast { ev });
     }
 
     /// The configured default options.
+    #[must_use]
     pub fn default_options(&self) -> &QueryOptions {
         &self.shared.defaults
-    }
-
-    /// Test hook: force-remove an entry, simulating a completed GC.
-    #[cfg(test)]
-    pub(crate) fn force_remove(&self, key: &QueryKey) {
-        self.shared.force_remove(key);
     }
 }
 

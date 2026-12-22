@@ -58,6 +58,7 @@ impl QueryOptions {
     /// SWR's `useSWRImmutable`: never revalidate automatically. Data counts
     /// as fresh forever and focus/online broadcasts are ignored; manual
     /// `revalidate()` and `invalidate()` still work.
+    #[must_use]
     pub fn immutable() -> Self {
         Self {
             stale_time: Duration::MAX,

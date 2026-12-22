@@ -29,7 +29,6 @@
 //! println!("{}", user.name);
 //! # }
 //! ```
-#![deny(missing_docs)]
 
 use std::future::Future;
 use std::marker::PhantomData;

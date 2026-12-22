@@ -3,8 +3,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use crate::erased::{BoxedFuture, ErasedFetcher, ErasedValue};
-use crate::key::QueryKey;
+use crate::erased::{ErasedFetcher, ErasedValue};
 use crate::marker::{MaybeSend, MaybeSync};
 
 /// A typed fetcher. Any `Fn(K) -> impl Future<Output = Result<T, E>>`
@@ -34,9 +33,7 @@ where
     }
 }
 
-/// Wrap a typed fetcher into the type-erased, `Arc`-ified form stored
-/// per entry. The typed key is captured here; the stored `QueryKey` argument
-/// is ignored.
+/// Bind the typed key once. Each flight clones it for the user fetcher.
 pub(crate) fn erase<K, T, E, F>(key: K, fetcher: F) -> ErasedFetcher
 where
     K: Clone + MaybeSend + MaybeSync + 'static,
@@ -44,13 +41,13 @@ where
     E: MaybeSend + MaybeSync + 'static,
     F: Fetcher<K, T, E>,
 {
-    Arc::new(move |_query_key: QueryKey| {
+    Arc::new(move || {
         let fut = fetcher.fetch(key.clone());
         Box::pin(async move {
             match fut.await {
                 Ok(value) => Ok(Arc::new(value) as ErasedValue),
                 Err(error) => Err(Arc::new(error) as ErasedValue),
             }
-        }) as BoxedFuture<Result<ErasedValue, ErasedValue>>
+        })
     })
 }

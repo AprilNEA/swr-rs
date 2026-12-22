@@ -10,6 +10,9 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[lints]
+workspace = true
+
 [features]
 default = ["tokio", "web"]
 # Tokio runtime on native targets; provides swr::client() / swr::default_runtime().
@@ -43,7 +46,7 @@ swr-ureq = { workspace = true, optional = true }
 swr-runtime-web = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tokio = { version = "1.53.1", features = ["rt", "macros", "time", "test-util"] }
+tokio = { workspace = true, default-features = true, features = ["rt", "macros", "time", "test-util"] }
 
 [[example]]
 name = "quickstart"

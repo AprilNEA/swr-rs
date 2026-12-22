@@ -13,12 +13,16 @@ use swr_runtime_web::WebRuntime;
 use wasm_bindgen_test::wasm_bindgen_test;
 
 /// Short gc_time so no long-lived `setTimeout` outlives the test process.
+fn test_options() -> QueryOptions {
+    QueryOptions {
+        gc_time: Duration::from_millis(50),
+        ..QueryOptions::default()
+    }
+}
+
 fn test_client() -> SwrClient {
     SwrClient::builder()
-        .default_options(QueryOptions {
-            gc_time: Duration::from_millis(50),
-            ..QueryOptions::default()
-        })
+        .default_options(test_options())
         .build(Arc::new(WebRuntime::new()))
 }
 
@@ -33,14 +37,7 @@ async fn fetch_subscribe_snapshot_smoke() {
         .expect("first load");
     assert_eq!(value.as_str(), "hi web");
 
-    let mut handle = client.subscribe::<_, String, String, _>(
-        "web",
-        fetcher,
-        QueryOptions {
-            gc_time: Duration::from_millis(50),
-            ..QueryOptions::default()
-        },
-    );
+    let mut handle = client.subscribe::<_, String, String, _>("web", fetcher, test_options());
     let state = handle.snapshot();
     assert_eq!(state.data.expect("cached").as_str(), "hi web");
     assert!(!state.is_loading);
