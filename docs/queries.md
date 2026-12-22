@@ -162,6 +162,10 @@ continue. Cancellation never guarantees rollback on a server.
 - `client.invalidate("user")` matches the segment prefix across **both** resource families and dynamic keys. Signed and unsigned integer segments are distinct.
 
 Active entries with a loader refetch. Idle entries stay stale until needed.
+Invalidating an already idle entry does not extend its GC deadline. This applies
+whether you invalidate one resource, a family, or a prefix. A stream of updates
+cannot keep unused entries alive. Reading a `CacheOnly` hit still renews the
+idle lifetime; `peek()` does not.
 
 ## Apply an optimistic edit
 

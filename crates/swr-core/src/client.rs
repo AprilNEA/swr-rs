@@ -441,7 +441,7 @@ impl SwrClient {
     }
 
     /// Mark every entry under `prefix` stale across types and resource families. Active entries
-    /// refetch immediately; idle ones refetch on their next read.
+    /// refetch immediately; idle ones stay stale without extending their GC deadline.
     pub fn invalidate(&self, prefix: impl IntoKeyPrefix) {
         self.shared.dispatch(Event::Invalidate(Invalidation::Prefix(
             prefix.into_prefix(),

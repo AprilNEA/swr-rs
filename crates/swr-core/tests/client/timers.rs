@@ -2,11 +2,68 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use swr_core::{Instant, QueryOptions, Runtime, RuntimeFuture, SwrClient};
+use swr_core::{
+    Instant, IntoSegments, QueryOptions, ReadPolicy, Resource, Runtime, RuntimeFuture, SwrClient,
+};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::common::{TestRuntime, client};
 use crate::counting_fetcher;
+
+struct Message;
+
+impl Resource for Message {
+    type Data = u32;
+    type ReadError = ();
+
+    fn segments(&self) -> impl IntoSegments {
+        "messages"
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalidation_does_not_renew_idle_entries() {
+    let clients = [client(), client(), client()];
+    let [exact, family, prefix] = clients.each_ref().map(|c| c.resource(Message));
+    for message in [&exact, &family, &prefix] {
+        message.set(42);
+    }
+    // Invalidate repeatedly up to t=280s, just before the default 300s GC.
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_secs(70)).await;
+        exact.invalidate();
+        clients[1].invalidate_family::<Message>();
+        clients[2].invalidate("messages");
+        for message in [&exact, &family, &prefix] {
+            assert_eq!(message.peek().unwrap().data.as_deref(), Some(&42));
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(21)).await;
+    assert!(exact.peek().is_none());
+    assert!(family.peek().is_none());
+    assert!(prefix.peek().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cache_hit_but_not_invalidation_extends_idle_deadline() {
+    let client = client();
+    for id in 0..2_u64 {
+        client.set::<_, u32, ()>(("messages", id), 42);
+    }
+    tokio::time::sleep(Duration::from_secs(200)).await;
+    client.invalidate("messages");
+    let key = ("messages", 1_u64);
+    let hit = client
+        .fetch(key, |_| async { Err::<u32, ()>(()) }, ReadPolicy::CacheOnly)
+        .await
+        .unwrap();
+    assert_eq!(*hit, 42);
+    tokio::time::sleep(Duration::from_secs(101)).await;
+    assert!(client.peek::<_, u32, ()>(("messages", 0_u64)).is_none());
+    assert!(client.peek::<_, u32, ()>(key).is_some());
+    tokio::time::sleep(Duration::from_secs(200)).await;
+    assert!(client.peek::<_, u32, ()>(key).is_none());
+}
 
 struct TrackedTimers(mpsc::UnboundedSender<oneshot::Receiver<()>>);
 

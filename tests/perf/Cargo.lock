@@ -162,7 +162,7 @@ dependencies = [
 name = "swr-candidate"
 version = "0.0.0"
 dependencies = [
- "swr-core 0.3.1",
+ "swr-core 0.3.2",
  "tokio",
 ]
 
@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "swr-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "parking_lot",
  "tokio",

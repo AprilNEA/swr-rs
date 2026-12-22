@@ -158,7 +158,11 @@ impl EntryCore {
     }
 
     fn invalidate(&mut self, key: &QueryKey, ctx: &mut Transition) {
-        ctx.mark_touched(key);
+        // A stale mark is not an access. Preserve the original idle deadline,
+        // but still schedule GC if invalidation retires a background flight.
+        if !self.is_quiescent() {
+            ctx.mark_touched(key);
+        }
         ctx.mark_notify(key);
         if let Activity::Mutating(batch) = &mut self.activity {
             batch.invalidation = Some(Mark::DuringWrite);

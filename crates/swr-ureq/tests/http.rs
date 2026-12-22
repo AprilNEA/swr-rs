@@ -178,22 +178,85 @@ async fn agent_controls_redirect_and_status_semantics() {
 
 #[tokio::test]
 async fn default_json_limit_accepts_boundary_and_rejects_larger_body() {
+    use std::io;
+    use std::time::Duration;
+
     const LIMIT: usize = 10 * 1024 * 1024;
+    // These are resource watchdogs, not assertions about parsing throughput.
+    const WATCHDOG: Duration = Duration::from_secs(60);
     for size in [LIMIT, LIMIT + 1] {
-        // A JSON string occupies exactly size bytes, including its quotes.
-        let body = format!("\"{}\"", "x".repeat(size - 2));
-        let (base, _, _server) = serve(Arc::new(move |_| (200, body.clone()))).await;
-        let fetcher: JsonFetcher<(), String> =
-            JsonFetcher::get(ureq::Agent::new_with_defaults(), move |_| base.clone());
-        let result = tokio::time::timeout(std::time::Duration::from_secs(5), fetcher.fetch(()))
-            .await
-            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move {
+            let transfer = async {
+                let (mut stream, _) = listener.accept().await?;
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut chunk).await?;
+                    if n == 0 {
+                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "request head"));
+                    }
+                    head.extend_from_slice(&chunk[..n]);
+                }
+                let response_head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     content-length: {size}\r\nconnection: close\r\n\r\n"
+                );
+                stream.write_all(response_head.as_bytes()).await?;
+                // Stream a JSON string of exactly size bytes, including quotes.
+                // No full-sized body, clone, or combined response allocation.
+                stream.write_all(b"\"").await?;
+                let chunk = [b'x'; 16 * 1024];
+                let mut remaining = size - 2;
+                while remaining > 0 {
+                    let n = remaining.min(chunk.len());
+                    stream.write_all(&chunk[..n]).await?;
+                    remaining -= n;
+                }
+                stream.write_all(b"\"").await?;
+                stream.shutdown().await
+            };
+            let result = tokio::time::timeout(WATCHDOG, transfer)
+                .await
+                .unwrap_or_else(|_| panic!("loopback server stalled for {size}-byte body"));
+            if let Err(error) = result {
+                // The oversized response may be rejected before the last write.
+                assert!(
+                    size > LIMIT
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::BrokenPipe
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::ConnectionAborted
+                        ),
+                    "loopback server failed for {size}-byte body: {error}"
+                );
+            }
+        });
+        let mut server = ServerGuard(server);
+        // Bound the actual blocking exchange; dropping an async timeout would
+        // only stop waiting and leave the worker running. Allow slow debug/CI runs.
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .timeout_global(Some(WATCHDOG))
+                .build(),
+        );
+        let fetcher: JsonFetcher<(), String> = JsonFetcher::get(agent, move |_| base.clone());
+        let result = fetcher.fetch(()).await;
+        (&mut server.0).await.unwrap_or_else(|error| {
+            panic!("loopback server task failed for {size}-byte body: {error}")
+        });
         if size == LIMIT {
-            assert_eq!(result.unwrap().len(), LIMIT - 2);
+            let body = result.unwrap_or_else(|error| {
+                panic!("exactly {LIMIT} bytes must decode within the default limit: {error:?}")
+            });
+            assert_eq!(body.len(), LIMIT - 2);
         } else {
             assert!(
                 matches!(&result, Err(ureq::Error::Json(error)) if error.to_string().contains("larger than request limit: 10485760")),
-                "{result:?}"
+                "{size}-byte body must fail because of the default JSON limit: {:?}",
+                result.as_ref().map(|body| body.len())
             );
         }
     }
